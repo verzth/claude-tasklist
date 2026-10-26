@@ -8,6 +8,7 @@
 //   <config>/sessions/<pid>.json             status file per running session
 //   <config>/projects/<slug>/<id>.jsonl      transcript
 //   <config>/tasklist/live/<id>.json         approvals and progress reported by the mod
+//   <config>/tasklist/settings.json          the pane's settings, shared by every session (passed through)
 // Written: <config>/tasklist/cache/<id>.json, where scan.mjs keeps its place per transcript.
 
 import {
@@ -367,7 +368,9 @@ export function scan({ config = defaultConfig(), pidCheck = true, store = memory
     }
   }
   store.prune?.(seen, now)
-  return { now, platform: process.platform, historyMs, sessions, errors }
+  // Passed through as is, so a pane follows a setting changed in another session; the mod checks it.
+  const settings = readJson(join(config, 'tasklist', 'settings.json'))
+  return { now, platform: process.platform, historyMs, sessions, errors, ...(settings && typeof settings === 'object' ? { settings } : {}) }
 }
 
 export function parseArgs(argv) {

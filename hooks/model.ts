@@ -1,6 +1,6 @@
 // Turns the scan into the items the pane draws. Pure functions, no engine calls.
 
-import type { Item, Kind, LiveApproval, Notify, PlanItem, Prefs, ScannedSession, ToolUse } from '../types'
+import type { Item, Kind, LiveApproval, Notify, PlanItem, Prefs, ScannedSession, Shared, ToolUse } from '../types'
 
 const HOUR = 60 * 60 * 1000
 /** The ranges Done recently cycles through, in hours. */
@@ -10,6 +10,30 @@ export const nextHistory = (h: number) => HISTORY_CHOICES[(HISTORY_CHOICES.index
 const ATTENTION: Kind[] = ['approval', 'decision', 'blocked']
 
 export const DEFAULT_PREFS: Prefs = { ignored: {}, clearedAt: 0, showIgnored: false, expanded: {}, folded: {}, notify: 'all', historyHours: 24 }
+
+// ---------- settings shared by every session ----------
+
+export const sharedOf = (p: Prefs): Shared => ({ ignored: p.ignored, clearedAt: p.clearedAt, notify: p.notify, historyHours: p.historyHours })
+
+export const sameShared = (a: Prefs, b: Prefs) =>
+  a.clearedAt === b.clearedAt &&
+  a.notify === b.notify &&
+  a.historyHours === b.historyHours &&
+  JSON.stringify(Object.entries(a.ignored).sort()) === JSON.stringify(Object.entries(b.ignored).sort())
+
+/** The shared settings file, checked field by field: anything malformed is left out. */
+export function readShared(raw: unknown): (Partial<Shared> & { updatedAt: number }) | undefined {
+  if (!raw || typeof raw !== 'object') return undefined
+  const r = raw as Record<string, unknown>
+  if (typeof r.updatedAt !== 'number' || !Number.isFinite(r.updatedAt)) return undefined
+  const out: Partial<Shared> & { updatedAt: number } = { updatedAt: r.updatedAt }
+  if (r.ignored && typeof r.ignored === 'object' && !Array.isArray(r.ignored))
+    out.ignored = Object.fromEntries(Object.entries(r.ignored as Record<string, unknown>).filter((e): e is [string, string] => typeof e[1] === 'string'))
+  if (typeof r.clearedAt === 'number' && Number.isFinite(r.clearedAt)) out.clearedAt = r.clearedAt
+  if (r.notify === 'all' || r.notify === 'important' || r.notify === 'off') out.notify = r.notify
+  if (typeof r.historyHours === 'number' && HISTORY_CHOICES.includes(r.historyHours)) out.historyHours = r.historyHours
+  return out
+}
 
 const firstLine = (s: unknown, n = 160) => {
   if (typeof s !== 'string') return undefined

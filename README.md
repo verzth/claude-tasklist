@@ -47,6 +47,8 @@ Requires Node.js 18 or newer on `PATH`: the session reader runs as a small Node 
 
 Ignore and Clear list only change this list. They never touch the session itself.
 
+Ignore, Clear list, Notify and the range are shared by every session: set them in one pane, and the panes and buttons of the other sessions follow within a second or two. Which steps and sections are shown stays with each pane.
+
 While the pane is open, a small watcher (`bridge/watch.mjs`) checks every session about once a second and updates the pane whenever something changed: a step reached, a tool started or finished, a question, a finish. There is no need to press Refresh. Each check is cheap: of each transcript, only what was appended since the last check is read.
 
 While the pane is closed, the button above the prompt is kept current by a one-shot scan: every 2 seconds the plugin checks whether any session's status file, or its report file under `~/.claude/tasklist/live/`, changed, and scans again when one did. Each session's copy of the plugin rewrites its report file when it reaches a step, wraps up or waits for an approval.
@@ -77,7 +79,8 @@ Everything stays on this machine. The pane reads local files and writes only:
 
 - `~/.claude/tasklist/live/<session>.json`: the tool name and a short excerpt of its input, such as the command, while it waits for your approval.
 - `~/.claude/tasklist/cache/<session>.json`: where the reader stopped in each transcript, and short summaries of the tasks within the range. Dropped two days after the session ends.
-- Its own settings: ignored cards, when the list was cleared, the Notify choice and the range.
+- `~/.claude/tasklist/settings.json`: the settings every session shares (ignored cards, when the list was cleared, the Notify choice and the range).
+- In the plugin's own storage, per session: which steps and sections are shown.
 
 Nothing is uploaded or sent to a model.
 

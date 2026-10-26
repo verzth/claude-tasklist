@@ -61,7 +61,15 @@ export type PastTask = {
   endAt?: number
 }
 
-export type Scan = { now: number; platform: string; historyMs?: number; sessions: ScannedSession[]; errors: string[] }
+export type Scan = {
+  now: number
+  platform: string
+  historyMs?: number
+  sessions: ScannedSession[]
+  errors: string[]
+  /** <config>/tasklist/settings.json as found on disk, unchecked: see `Shared`. */
+  settings?: unknown
+}
 
 export type Kind = 'approval' | 'decision' | 'blocked' | 'running' | 'done' | 'idle'
 
@@ -108,6 +116,9 @@ export type Prefs = {
 }
 
 export type Notify = 'all' | 'important' | 'off'
+
+/** The settings every session shares, kept in <config>/tasklist/settings.json. The rest of Prefs is per session. */
+export type Shared = Pick<Prefs, 'ignored' | 'clearedAt' | 'notify' | 'historyHours'>
 
 declare module 'claude-code' {
   interface PluginState {

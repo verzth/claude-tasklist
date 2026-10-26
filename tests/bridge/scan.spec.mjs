@@ -247,3 +247,16 @@ test('the range is an option: a longer one reads the transcript again, further b
   assert.equal(threeDays.history.length, 1)
   assert.equal(advance(threeDays, path, now).history.length, 1, 'a shorter range keeps what was read; view() trims it')
 })
+
+test('the shared settings file is passed through with the scan, and left out when absent', () => {
+  const dir = config([])
+  const store = new Map()
+  const mem = { get: id => store.get(id), set: (id, s) => store.set(id, s) }
+  assert.equal(scan({ config: dir, pidCheck: false, store: mem }).settings, undefined)
+  mkdirSync(join(dir, 'tasklist'), { recursive: true })
+  const settings = { ignored: {}, clearedAt: 5, notify: 'off', historyHours: 72, updatedAt: 9 }
+  writeFileSync(join(dir, 'tasklist', 'settings.json'), JSON.stringify(settings))
+  assert.deepEqual(scan({ config: dir, pidCheck: false, store: mem }).settings, settings)
+  writeFileSync(join(dir, 'tasklist', 'settings.json'), '{"half')
+  assert.equal(scan({ config: dir, pidCheck: false, store: mem }).settings, undefined, 'a file caught mid-write is skipped')
+})
