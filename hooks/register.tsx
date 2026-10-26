@@ -1,0 +1,539 @@
+import { atom, read, update } from 'claude-code'
+import type { EngineInterface, Register, RenderChildren } from 'claude-code'
+
+import type { Item, LiveApproval, Prefs, Scan, Tab } from '../types'
+import {
+  ago,
+  bandText,
+  buildView,
+  clock,
+  continueUrl,
+  DEFAULT_PREFS,
+  shortPath,
+  since,
+  stepSummary,
+} from './model'
+
+const PANE = 'tasklist'
+const TICK_MS = 5_000
+const BUSY_EVERY_MS = 5_000 // pane open and a session working
+const IDLE_EVERY_MS = 60_000 // pane open, every session idle
+const CLOSED_EVERY_MS = 30_000 // pane closed: only the band above the prompt reads it
+const SCAN_TIMEOUT_MS = 15_000
+
+const scanState = atom({ plugin: 'tasklist', key: 'scan' } as const, null)
+const scanError = atom({ plugin: 'tasklist', key: 'scanError' } as const, null)
+const tab = atom({ plugin: 'tasklist', key: 'tab' } as const, 'overview')
+const prefs = atom({ plugin: 'tasklist', key: 'prefs' } as const, DEFAULT_PREFS)
+const refreshing = atom({ plugin: 'tasklist', key: 'refreshing' } as const, false)
+const selfId = atom({ plugin: 'tasklist', key: 'selfId' } as const, '')
+
+let isOpen = false
+let lastScanAt = 0
+let scanning: Promise<void> | undefined
+let timer: { cancel: () => void } | undefined
+let home = ''
+let configDir = ''
+let ownId = ''
+const pending = new Map<string, LiveApproval>()
+
+const DECISION = { text: 'DECISION', color: 'suggestion' }
+const KIND_LABEL: Record<string, { text: string; color: string }> = {
+  approval: { text: 'APPROVAL', color: 'warning' },
+  decision: { text: 'DECISION', color: 'suggestion' },
+  blocked: { text: 'BLOCKED', color: 'error' },
+}
+
+// ---------- paths ----------
+
+async function paths($: EngineInterface) {
+  if (!home) home = (await $.env.get('HOME')) ?? (await $.env.get('USERPROFILE')) ?? ''
+  if (!configDir) configDir = (await $.env.get('CLAUDE_CONFIG_DIR')) || `${home}/.claude`
+  return { home, configDir }
+}
+
+// ---------- what this session reports about itself ----------
+
+/** Only short strings, numbers and an AskUserQuestion's questions: the file is read by every session. */
+function slim(input: unknown): Record<string, unknown> {
+  const out: Record<string, unknown> = {}
+  if (!input || typeof input !== 'object') return out
+  for (const [k, v] of Object.entries(input as Record<string, unknown>)) {
+    if (Object.keys(out).length >= 8) break
+    if (typeof v === 'string') out[k] = v.length > 400 ? `${v.slice(0, 399)}…` : v
+    else if (typeof v === 'number' || typeof v === 'boolean') out[k] = v
+    else if (k === 'questions' && Array.isArray(v))
+      out.questions = v.slice(0, 4).map((q: { question?: string; header?: string; options?: { label?: string }[] }) => ({
+        question: q?.question?.slice(0, 300),
+        header: q?.header?.slice(0, 40),
+        options: (q?.options ?? []).slice(0, 6).map(o => o?.label?.slice(0, 60)),
+      }))
+  }
+  return out
+}
+
+async function writeLive($: EngineInterface) {
+  if (!ownId) return
+  const { configDir: dir } = await paths($)
+  const body = { sessionId: ownId, approvals: [...pending.values()], updatedAt: await $.clock.now() }
+  await $.fs.write(`${dir}/tasklist/live/${ownId}.json`, `${JSON.stringify(body)}\n`)
+}
+
+const reportLive = ($: EngineInterface) =>
+  void writeLive($).catch(err => $.ui.log(`tasklist: could not write the approval file: ${err instanceof Error ? err.message : String(err)}`))
+
+// ---------- scanning ----------
+
+async function runScan($: EngineInterface) {
+  if (scanning) return scanning
+  scanning = (async () => {
+    await update($, refreshing, () => true)
+    try {
+      const run = await $.process.run(['node', `${$.plugin.root}/bridge/scan.mjs`], { timeoutMs: SCAN_TIMEOUT_MS })
+      const line = run.stdout.trim().split('\n').at(-1) ?? ''
+      if (run.exitCode !== 0 || !line) throw new Error(run.stderr.trim().split('\n').at(-1) || `exit code ${run.exitCode}`)
+      const result = JSON.parse(line) as Scan
+      await update($, scanState, () => result)
+      await update($, scanError, () => null)
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err)
+      await update($, scanError, () => (/ENOENT|not found/i.test(msg) ? 'Node.js was not found on PATH; the scan needs it.' : msg))
+    } finally {
+      lastScanAt = await $.clock.now()
+      await update($, refreshing, () => false)
+      scanning = undefined
+    }
+  })()
+  return scanning
+}
+
+async function tick($: EngineInterface) {
+  const now = await $.clock.now()
+  const scan = await read($, scanState)
+  const working = scan?.sessions.some(s => s.status !== 'idle') ?? false
+  const every = isOpen ? (working ? BUSY_EVERY_MS : IDLE_EVERY_MS) : CLOSED_EVERY_MS
+  if (now - lastScanAt >= every - 500) await runScan($)
+}
+
+// ---------- prefs ----------
+
+async function setPrefs($: EngineInterface, fn: (p: Prefs) => Prefs) {
+  const next = await update($, prefs, p => fn({ ...DEFAULT_PREFS, ...p }))
+  await $.store.set('prefs', next)
+}
+
+// ---------- actions ----------
+
+async function openSession($: EngineInterface, item: Item) {
+  const url = continueUrl(item)
+  if (!url) {
+    $.ui.toast(`"${item.name}" runs outside the Desktop app, so there is no session to jump to.`)
+    return
+  }
+  const platform = (await read($, scanState))?.platform ?? 'darwin'
+  const argv = platform === 'win32' ? ['cmd', '/c', 'start', '', url] : platform === 'darwin' ? ['open', url] : ['xdg-open', url]
+  try {
+    const run = await $.process.run(argv, { timeoutMs: 10_000 })
+    if (run.exitCode !== 0) throw new Error(run.stderr.trim() || `exit code ${run.exitCode}`)
+  } catch (err) {
+    $.ui.toast(`Could not open the session: ${err instanceof Error ? err.message : String(err)}`)
+  }
+}
+
+async function openPane($: EngineInterface) {
+  const placed = await $.ui.open({ id: PANE, title: 'Tasks', columns: 64, rows: 40 })
+  isOpen = placed.isPlaced
+  await $.store.set('open', true)
+  if (isOpen) void runScan($)
+}
+
+async function autoOpen($: EngineInterface) {
+  if ((await $.store.get('open')) !== true) return
+  await openPane($).catch(err => $.ui.log(`tasklist: ${err instanceof Error ? err.message : String(err)}`))
+}
+
+// ---------- register ----------
+
+export const register: Register = on => {
+  on('session.start', async ($, e, next) => {
+    const started = await next(e)
+    ownId = await $.session.id()
+    await update($, selfId, () => ownId)
+    pending.clear()
+    await $.command.register({ name: 'tasks', description: 'Open the Tasks pane: what every session needs from you (args: refresh)', immediate: true })
+    const saved = (await $.store.get('prefs')) as Partial<Prefs> | undefined
+    if (saved) await update($, prefs, () => ({ ...DEFAULT_PREFS, ...saved, showIgnored: false }))
+
+    timer?.cancel()
+    timer = $.clock.every(TICK_MS, () => void tick($).catch(() => undefined))
+    void runScan($)
+    if (e.isInteractive && e.surface) await autoOpen($)
+    return started
+  })
+
+  on('session.attach', { surface: 'desktop' }, async ($, e, next) => {
+    const attached = await next(e)
+    $.clock.after(50, () => void autoOpen($))
+    return attached
+  })
+
+  on('session.end', async ($, e, next) => {
+    timer?.cancel()
+    if (pending.size) {
+      pending.clear()
+      await writeLive($).catch(() => undefined)
+    }
+    return next(e)
+  })
+
+  // A call that waits for the person's approval: tell the other sessions.
+  on('tool.check', async ($, e, next) => {
+    const verdict = await next(e)
+    // Reporting never changes the verdict, and a failure here never reaches the call.
+    if (verdict.decision === 'ask' && e.tool_use_id && ownId) {
+      try {
+        pending.set(e.tool_use_id, {
+          toolUseId: e.tool_use_id,
+          tool: e.tool,
+          input: slim(e.input),
+          at: Date.now(),
+          ...(e.agentId ? { agentId: e.agentId } : {}),
+        })
+        reportLive($)
+      } catch {}
+    }
+    return verdict
+  })
+
+  // Answered (and run, or refused): no longer waiting.
+  on('tool.call', async ($, e, next) => {
+    try {
+      return await next(e)
+    } finally {
+      if (pending.delete(e.tool_use_id)) reportLive($)
+    }
+  })
+
+  on('turn.complete', async ($, e, next) => {
+    const done = await next(e)
+    if (e.agentId === undefined) {
+      if (pending.size) {
+        pending.clear()
+        reportLive($)
+      }
+      // A session that just finished is news for the band in every other session.
+      if (!isOpen) $.clock.after(1_500, () => void runScan($))
+    }
+    return done
+  })
+
+  on('command.run', { command: 'tasks' }, async ($, e) => {
+    if (e.args.trim() === 'refresh') {
+      await runScan($)
+      const err = await read($, scanError)
+      return { text: err ? `Could not read the sessions: ${err}` : 'Tasks refreshed.' }
+    }
+    await openPane($)
+    return { text: 'Tasks pane opened.' }
+  })
+
+  on('ui.close', ($, e, next) => {
+    if (e.id === PANE) {
+      isOpen = false
+      if (e.origin.kind === 'person') void $.store.set('open', false).catch(() => undefined)
+    }
+    return next(e)
+  })
+
+  // ---------- the band above the prompt ----------
+
+  on('ui.render', { component: 'AbovePrompt' }, async ($, e, next) => {
+    const previous = await next(e)
+    if (e.props.hasSurvey) return previous
+    const { Box, Button, Text } = $.ui.resolve(e)
+    const scan = await read($, scanState)
+    const p = await read($, prefs)
+    const me = await read($, selfId)
+    const view = scan ? buildView(scan.sessions, p, me, scan.now) : undefined
+    // This session's own asks are on screen already.
+    const others = view?.attention.filter(i => !i.isSelf) ?? []
+    const text = bandText(others)
+    return (
+      <Box key="tasklist-band" flexDirection="row" flexWrap="wrap" alignItems="center" columnGap={1} rowGap={1}>
+        {previous}
+        <Button key="open-tasks" label={others.length ? `Tasks ${others.length}` : 'Tasks'} onPress={() => void openPane($)} />
+        {text ? <Text color="warning">{`● ${text}`}</Text> : null}
+      </Box>
+    )
+  })
+
+  // ---------- the pane ----------
+
+  on('ui.render', { component: 'Pane', requestId: PANE }, async ($, e) => {
+    const table = $.ui.resolve(e)
+    const { Box, Text, Button } = table
+    const Svg = e.surface !== 'terminal' && 'Svg' in table ? table.Svg : undefined
+    if (!isOpen) {
+      isOpen = true
+      $.clock.after(1, () => void runScan($))
+    }
+
+    const scan = await read($, scanState)
+    const err = await read($, scanError)
+    const current = await read($, tab)
+    const p = { ...DEFAULT_PREFS, ...(await read($, prefs)) }
+    const me = await read($, selfId)
+    const busy = await read($, refreshing)
+    const now = scan?.now ?? (await $.clock.now())
+    const view = buildView(scan?.sessions ?? [], p, me, now)
+    const width = Math.max(240, Math.min(900, e.props.bodyColumns * 9))
+
+    const setTab = (t: Tab) => () => void update($, tab, () => t)
+    const fold = (id: string) => () => void setPrefs($, x => ({ ...x, folded: { ...x.folded, [id]: !x.folded[id] } }))
+    const ignore = (i: Item) => () => void setPrefs($, x => ({ ...x, ignored: { ...x.ignored, [i.sessionId]: i.fingerprint } }))
+    const unignore = (i: Item) => () =>
+      void setPrefs($, x => {
+        const { [i.sessionId]: _, ...rest } = x.ignored
+        return { ...x, ignored: rest }
+      })
+    const toggleSteps = (i: Item, shown: boolean) => () => void setPrefs($, x => ({ ...x, expanded: { ...x.expanded, [i.sessionId]: !shown } }))
+    const clearDone = () => void setPrefs($, x => ({ ...x, clearedAt: now }))
+    const open = (i: Item) => () => void openSession($, i)
+
+    const where = (i: Item) => [i.isSelf ? `${i.name} (this session)` : i.name, shortPath(i.cwd, home)].filter(Boolean).join(' · ')
+
+    const bar = (doneCount: number, total: number, key: string) => {
+      const frac = total ? doneCount / total : 0
+      if (Svg)
+        return (
+          <Svg
+            key={key}
+            alt={`${doneCount} of ${total} steps done`}
+            width={width}
+            height={4}
+            source={`<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="4"><rect width="${width}" height="4" rx="2" fill="#8884"/><rect width="${Math.round(width * frac)}" height="4" rx="2" fill="#3fb950"/></svg>`}
+          />
+        )
+      const cells = 24
+      const filled = Math.round(cells * frac)
+      return <Text color="success">{`${'━'.repeat(filled)}${'─'.repeat(cells - filled)}`}</Text>
+    }
+
+    const sectionHead = (id: string, title: string, count: number, right?: RenderChildren) => (
+      <Box flexDirection="row" justifyContent="space-between" alignItems="center">
+        <Button key={`fold-${id}`} plain label={`${p.folded[id] ? '›' : '⌄'} ${title} · ${count}`} onPress={fold(id)} />
+        {right ?? null}
+      </Box>
+    )
+
+    const attentionCard = (i: Item, isIgnored: boolean) => {
+      const kind = KIND_LABEL[i.kind] ?? DECISION
+      const when =
+        i.at === undefined ? '' : i.kind === 'approval' ? `waiting ${ago(now - i.at)}` : i.kind === 'blocked' ? `since ${since(i.at, now)}` : `asked ${ago(now - i.at)} ago`
+      return (
+        <Box key={`card-${i.sessionId}`} flexDirection="column" gap="xs" padding={1} borderStyle="round" borderColor={kind.color}>
+          <Box flexDirection="row" justifyContent="space-between">
+            <Text color={kind.color} weight="bold" size="caption">
+              {kind.text}
+            </Text>
+            <Text dimColor size="caption">
+              {when}
+            </Text>
+          </Box>
+          <Text weight="semibold">{i.title}</Text>
+          {i.body ? <Text>{i.body}</Text> : null}
+          {i.options?.length ? <Text dimColor>{`Options: ${i.options.join('  ·  ')}`}</Text> : null}
+          <Text dimColor size="caption">
+            {where(i)}
+          </Text>
+          <Box flexDirection="row" columnGap={1}>
+            {i.isSelf ? null : <Button key={`open-${i.sessionId}`} variant="primary" label="Open session →" onPress={open(i)} />}
+            {isIgnored ? (
+              <Button key={`unignore-${i.sessionId}`} label="Unignore" onPress={unignore(i)} />
+            ) : (
+              <Button key={`ignore-${i.sessionId}`} label="Ignore" onPress={ignore(i)} />
+            )}
+          </Box>
+        </Box>
+      )
+    }
+
+    const runningCard = (i: Item, n: number) => {
+      const sum = stepSummary(i.steps)
+      const shown = p.expanded[i.sessionId] ?? n === 0
+      return (
+        <Box key={`run-${i.sessionId}`} flexDirection="column" gap="xs" padding={1} borderStyle="round" borderColor="subtle">
+          <Box flexDirection="row" justifyContent="space-between">
+            <Text color="success" size="caption">{`● Working${i.at ? ` · ${ago(now - i.at)}` : ''}`}</Text>
+            {sum ? <Text dimColor size="caption">{`${sum.index + 1} of ${sum.total} steps`}</Text> : null}
+          </Box>
+          <Text weight="semibold">{i.isSelf ? `${i.title} (this session)` : i.title}</Text>
+          <Text dimColor size="caption">
+            {shortPath(i.cwd, home)}
+          </Text>
+          {sum ? bar(sum.done, sum.total, `bar-${i.sessionId}`) : null}
+          {sum && !shown && sum.current ? <Text>{`• ${sum.current.content}`}</Text> : null}
+          {sum && shown
+            ? i.steps!.map(s =>
+                s.status === 'completed' ? (
+                  <Text dimColor>{`✓ ${s.content}`}</Text>
+                ) : s.status === 'in_progress' ? (
+                  <Text weight="semibold">{`• ${s.content}`}</Text>
+                ) : (
+                  <Text dimColor>{`○ ${s.content}`}</Text>
+                ),
+              )
+            : null}
+          {!sum && i.body ? <Text dimColor>{i.body}</Text> : null}
+          <Box flexDirection="row" columnGap={1}>
+            {i.isSelf ? null : <Button key={`open-${i.sessionId}`} label="Open session →" onPress={open(i)} />}
+            {sum ? (
+              <Button key={`steps-${i.sessionId}`} plain label={shown ? 'Hide steps' : `Show ${sum.total} steps`} onPress={toggleSteps(i, shown)} />
+            ) : null}
+          </Box>
+        </Box>
+      )
+    }
+
+    const doneRow = (i: Item) => (
+      <Box key={`done-${i.sessionId}`} flexDirection="column" paddingY={1}>
+        <Box flexDirection="row" justifyContent="space-between">
+          <Button key={`done-open-${i.sessionId}`} plain label={`✓ ${i.isSelf ? `${i.title} (this session)` : i.title}`} onPress={open(i)} />
+          <Text dimColor size="caption">
+            {i.at ? since(i.at, now) : ''}
+          </Text>
+        </Box>
+        {i.body ? (
+          <Text dimColor size="footnote" wrap="truncate-end">
+            {i.body}
+          </Text>
+        ) : null}
+      </Box>
+    )
+
+    const needsSection = () => {
+      const right = view.ignored.length ? (
+        <Button
+          key="show-ignored"
+          plain
+          label={`${view.ignored.length} ignored · ${p.showIgnored ? 'Hide' : 'Show'}`}
+          onPress={() => void setPrefs($, x => ({ ...x, showIgnored: !x.showIgnored }))}
+        />
+      ) : null
+      return (
+        <Box flexDirection="column" gap="sm">
+          {sectionHead('needs', 'Needs you', view.attention.length, right)}
+          {p.folded.needs ? null : view.attention.length ? (
+            view.attention.map(i => attentionCard(i, false))
+          ) : (
+            <Box flexDirection="column" alignItems="center" padding={1} borderStyle="round" borderColor="subtle">
+              <Text color="success">✓</Text>
+              <Text weight="semibold">Nothing needs you</Text>
+              <Text dimColor size="footnote">
+                Approvals, questions and blockers from your sessions show up here as soon as they happen.
+              </Text>
+            </Box>
+          )}
+          {!p.folded.needs && p.showIgnored ? view.ignored.map(i => attentionCard(i, true)) : null}
+        </Box>
+      )
+    }
+
+    const runningSection = () => (
+      <Box flexDirection="column" gap="sm">
+        {sectionHead('running', 'Running', view.running.length, <Text dimColor size="caption">newest first</Text>)}
+        {p.folded.running ? null : view.running.length ? (
+          view.running.map(runningCard)
+        ) : (
+          <Text dimColor>No session is working right now.</Text>
+        )}
+      </Box>
+    )
+
+    const doneSection = () => (
+      <Box flexDirection="column" gap="xs">
+        {sectionHead(
+          'done',
+          'Done recently',
+          view.done.length,
+          view.done.length ? <Button key="clear-done" label="Clear list" onPress={clearDone} /> : null,
+        )}
+        {p.folded.done ? null : view.done.length ? view.done.map(doneRow) : <Text dimColor>Nothing finished since the list was cleared.</Text>}
+      </Box>
+    )
+
+    const STATE_TEXT: Record<string, [string, string]> = {
+      approval: ['needs approval', 'warning'],
+      decision: ['needs a decision', 'suggestion'],
+      blocked: ['blocked', 'error'],
+      running: ['working', 'success'],
+      done: ['idle', 'inactive'],
+    }
+    const allSection = () => (
+      <Box flexDirection="column" gap="xs">
+        {view.all.map(i => (
+          <Box key={`all-${i.sessionId}`} flexDirection="row" justifyContent="space-between" alignItems="center" paddingY={1}>
+            <Box flexDirection="column" flexShrink={1}>
+              <Text weight="medium">{i.isSelf ? `${i.name} (this session)` : i.name}</Text>
+              <Text dimColor size="caption">
+                {[shortPath(i.cwd, home), i.at ? `${ago(now - i.at)} ago` : ''].filter(Boolean).join(' · ')}
+              </Text>
+            </Box>
+            <Box flexDirection="row" columnGap={1} alignItems="center">
+              <Text color={STATE_TEXT[i.kind]?.[1] ?? 'inactive'} size="caption">
+                {STATE_TEXT[i.kind]?.[0] ?? i.kind}
+              </Text>
+              {i.isSelf ? null : <Button key={`all-open-${i.sessionId}`} label="Open" onPress={open(i)} />}
+            </Box>
+          </Box>
+        ))}
+      </Box>
+    )
+
+    const tabs: [Tab, string, number][] = [
+      ['overview', 'Needs you', view.attention.length],
+      ['running', 'Running', view.running.length],
+      ['done', 'Done', view.done.length],
+      ['all', 'All', view.all.length],
+    ]
+    const count = scan?.sessions.length ?? 0
+
+    return (
+      <Box flexDirection="column" gap="md" padding={1}>
+        <Box flexDirection="row" justifyContent="space-between" alignItems="center">
+          <Box flexDirection="column">
+            <Text size="heading" weight="semibold">
+              Tasks
+            </Text>
+            <Text dimColor size="caption">
+              {scan ? `${count} session${count === 1 ? '' : 's'} on this machine · updated ${clock(scan.now)}` : 'Reading sessions…'}
+            </Text>
+          </Box>
+          <Button key="refresh" label={busy ? 'Refreshing…' : '↻ Refresh'} onPress={() => void runScan($)} />
+        </Box>
+        <Box flexDirection="row" flexWrap="wrap" columnGap={1} rowGap={1}>
+          {tabs.map(([t, label, n]) => (
+            <Button key={`tab-${t}`} variant={t === current ? 'primary' : 'secondary'} label={`${label} ${n}`} onPress={setTab(t)} />
+          ))}
+        </Box>
+        {err ? <Text color="error">{`Could not read the sessions: ${err}`}</Text> : null}
+        {current === 'overview' ? (
+          <Box flexDirection="column" gap="md">
+            {needsSection()}
+            {runningSection()}
+            {doneSection()}
+          </Box>
+        ) : current === 'running' ? (
+          runningSection()
+        ) : current === 'done' ? (
+          doneSection()
+        ) : (
+          allSection()
+        )}
+        <Text dimColor size="footnote">
+          {`Sessions on this machine. Refreshes every ${BUSY_EVERY_MS / 1000} s while one is working, every minute otherwise. Nothing is sent to a model.`}
+        </Text>
+      </Box>
+    )
+  })
+}

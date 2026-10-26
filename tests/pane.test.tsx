@@ -1,0 +1,229 @@
+import { expect, mock, test } from 'claude-code/testing'
+import type { On } from 'claude-code'
+
+const PANE = {
+  plugin: 'tasklist',
+  component: 'Pane',
+  requestId: 'tasklist',
+  props: {
+    title: 'Tasks',
+    isFocused: false,
+    bodyColumns: 60,
+    placement: 'dock',
+    scroll: { offset: 0, bodyRows: 60 },
+    view: {},
+  },
+} as const
+
+const BAND = {
+  plugin: 'tasklist',
+  component: 'AbovePrompt',
+  props: { hasSurvey: false, isWorking: false, maxRows: 4, bodyColumns: 80, scroll: { offset: 0, bodyRows: 4 }, view: {} },
+} as const
+
+const NOW = Date.UTC(2026, 9, 26, 10, 0, 0)
+const MIN = 60_000
+
+const session = (id: string, extra: Record<string, unknown>) => ({
+  sessionId: id,
+  hostSessionId: `local_${id}`,
+  name: id,
+  cwd: `/home/u/work/${id}`,
+  status: 'idle',
+  approvals: [],
+  ...extra,
+})
+
+const SCAN = {
+  now: NOW,
+  platform: 'darwin',
+  errors: [],
+  sessions: [
+    session('self', {
+      name: 'Tasks pane',
+      status: 'busy',
+      promptAt: NOW - 12 * MIN,
+      plan: [
+        { content: 'Read pane code', status: 'completed' },
+        { content: 'Write the scanner', status: 'in_progress' },
+        { content: 'Commit', status: 'pending' },
+      ],
+    }),
+    session('checkout', {
+      name: 'Checkout redesign',
+      status: 'busy',
+      promptAt: NOW - 20 * MIN,
+      approvals: [
+        {
+          toolUseId: 't1',
+          tool: 'Bash',
+          input: { command: 'pnpm install --frozen-lockfile', description: 'Install the locked dependencies' },
+          at: NOW - 4 * MIN,
+        },
+      ],
+    }),
+    session('release', {
+      name: 'Release prep',
+      wrap: { recap: 'Release notes ready.', ask: 'Publish release 2.4.0?', blocked: false, actions: ['Publish now', 'Try it first'], at: NOW - 18 * MIN },
+    }),
+    session('migrate', {
+      name: 'Migrate orders table',
+      wrap: { recap: 'Needs a credential only you have.', ask: 'Needs the staging database password', blocked: true, actions: [], at: NOW - 30 * MIN },
+    }),
+    session('nightly', {
+      name: 'Nightly sync timeout',
+      status: 'busy',
+      promptAt: NOW - 3 * MIN,
+      plan: [
+        { content: 'Reproduce the timeout', status: 'in_progress' },
+        { content: 'Write the failing test', status: 'pending' },
+      ],
+    }),
+    session('readme', { name: 'README screenshots', wrap: { recap: 'Screenshots added.', blocked: false, actions: [], at: NOW - 60 * MIN } }),
+    session('old', { name: 'Old work', wrap: { recap: 'Long done.', blocked: false, actions: [], at: NOW - 3 * 24 * 60 * MIN } }),
+  ],
+}
+
+function engine(on: On) {
+  mock.clock(on, { now: NOW })
+  mock.store(on)
+  mock.env(on, { HOME: '/home/u' })
+  const calls = { runs: [] as (readonly string[])[], writes: [] as { path: string; text: string }[] }
+  on('process.run', (_, e) => {
+    calls.runs.push(e.argv)
+    const isScan = String(e.argv[1] ?? '').endsWith('/bridge/scan.mjs')
+    return {
+      value: { exitCode: 0, stdout: isScan ? `${JSON.stringify(SCAN)}\n` : '', stderr: '', isStdoutTruncated: false, isStderrTruncated: false },
+    }
+  })
+  on('fs.write', (_, e) => {
+    calls.writes.push({ path: e.path, text: e.text })
+    return { value: undefined }
+  })
+  on('session.id', () => ({ value: 'self' }))
+  on('command.register', () => ({ value: { command: 'tasks' } }))
+  on('ui.open', () => ({ value: { isPlaced: true } }))
+  on('ui.toast', () => ({ value: undefined }))
+  on('ui.log', () => ({ value: undefined }))
+  on('session.start', (_, e) => ({ cwd: e.cwd }))
+  return calls
+}
+
+// The test environment has timers; the hooks module's types leave them out.
+declare const setTimeout: (fn: () => void, ms: number) => unknown
+const settle = () => new Promise<void>(r => setTimeout(r, 20))
+
+test('the pane sorts sessions into needs-you, running and done', async ($, on) => {
+  const calls = engine(on)
+  await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
+  await settle()
+  expect(calls.runs.some(a => a[0] === 'node'), 'scanned at start').toBe(true)
+
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  expect((await ui.find({ type: 'Button', key: 'tab-overview' }))?.props.label).toBe('Needs you 3')
+  expect((await ui.find({ type: 'Button', key: 'tab-running' }))?.props.label).toBe('Running 2')
+  expect((await ui.find({ type: 'Button', key: 'tab-done' }))?.props.label).toBe('Done 1')
+  expect((await ui.find({ type: 'Button', key: 'tab-all' }))?.props.label).toBe('All 7')
+
+  expect(await ui.find({ type: 'Text', text: 'Allow: pnpm install --frozen-lockfile' }), 'approval card').toBeTruthy()
+  expect(await ui.find({ type: 'Text', text: 'waiting 4 min' })).toBeTruthy()
+  expect(await ui.find({ type: 'Text', text: 'Install the locked dependencies' })).toBeTruthy()
+  expect(await ui.find({ type: 'Text', text: 'Publish release 2.4.0?' }), 'decision card').toBeTruthy()
+  expect(await ui.find({ type: 'Text', text: /Options: Publish now/ })).toBeTruthy()
+  expect(await ui.find({ type: 'Text', text: 'Needs the staging database password' }), 'blocked card').toBeTruthy()
+  expect(await ui.find({ type: 'Text', text: 'Checkout redesign · ~/work/checkout' })).toBeTruthy()
+
+  // The newest running session shows its steps; the other only its current step.
+  expect(await ui.find({ type: 'Text', text: '• Reproduce the timeout' })).toBeTruthy()
+  expect((await ui.find({ type: 'Button', key: 'steps-self' }))?.props.label).toBe('Show 3 steps')
+  expect(await ui.find({ type: 'Button', key: 'open-self' }), 'no jump to the session you are in').toBeUndefined()
+  expect(await ui.find({ type: 'Button', key: 'done-open-readme' })).toBeTruthy()
+  expect(await ui.find({ type: 'Button', key: 'done-open-old' }), 'older than a day').toBeUndefined()
+  await ui.unmount()
+})
+
+test('Ignore hides a card until the session asks something new; Clear list empties Done', async ($, on) => {
+  engine(on)
+  await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
+  await settle()
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+
+  await ui.press({ key: 'ignore-release' })
+  expect(await ui.find({ type: 'Text', text: 'Publish release 2.4.0?' }), 'hidden').toBeUndefined()
+  expect((await ui.find({ type: 'Button', key: 'tab-overview' }))?.props.label).toBe('Needs you 2')
+  expect((await ui.find({ type: 'Button', key: 'show-ignored' }))?.props.label).toBe('1 ignored · Show')
+
+  await ui.press({ key: 'show-ignored' })
+  expect(await ui.find({ type: 'Button', key: 'unignore-release' })).toBeTruthy()
+  await ui.press({ key: 'unignore-release' })
+  expect((await ui.find({ type: 'Button', key: 'tab-overview' }))?.props.label).toBe('Needs you 3')
+
+  await ui.press({ key: 'clear-done' })
+  expect(await ui.find({ type: 'Button', key: 'done-open-readme' })).toBeUndefined()
+  expect(await ui.find({ type: 'Text', text: /Nothing finished since/ })).toBeTruthy()
+  await ui.unmount()
+})
+
+test('Open session opens the Desktop deep link', async ($, on) => {
+  const calls = engine(on)
+  await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
+  await settle()
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  await ui.press({ key: 'open-checkout' })
+  expect(calls.runs.at(-1)).toEqual(['open', 'claude://code/continue?session=local_checkout&source=tasklist'])
+  await ui.unmount()
+})
+
+test('the band counts what other sessions need and opens the pane', async ($, on) => {
+  engine(on)
+  on('ui.render', { component: 'AbovePrompt' }, ($, e) => {
+    const { Box } = $.ui.resolve(e)
+    return <Box /> // nothing else draws in the band
+  })
+  await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
+  await settle()
+  const band = await $.ui.mount({ ...BAND, surface: 'desktop' })
+  expect((await band.find({ type: 'Button', key: 'open-tasks' }))?.props.label).toBe('Tasks 3')
+  expect((await band.find({ type: 'Text', text: /Checkout redesign/ }))?.text).toBe('● Checkout redesign waits for your approval · 2 more')
+  await band.unmount()
+})
+
+test('the terminal draws the pane without images', async ($, on) => {
+  engine(on)
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  await settle()
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect(await ui.find({ type: 'Text', text: /━/ }), 'text progress bar').toBeTruthy()
+  await ui.unmount()
+})
+
+test('an approval this session waits for is written for the other sessions, and cleared when the session ends', async ($, on) => {
+  const calls = engine(on)
+  on('tool.check', () => ({ decision: 'ask' }))
+  on('session.end', () => ({ sessionId: 'self' }))
+  await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
+  const verdict = await $.tool.check({ tool: 'Bash', input: { command: 'pnpm install', description: 'Install' }, tool_use_id: 'toolu_1' })
+  expect(verdict.decision, 'the verdict is left as it was').toBe('ask')
+  await settle()
+
+  expect(calls.writes[0]?.path).toBe('/home/u/.claude/tasklist/live/self.json')
+  const during = JSON.parse(calls.writes[0]?.text ?? '{}')
+  expect(during.approvals?.[0]?.tool).toBe('Bash')
+  expect(during.approvals?.[0]?.toolUseId).toBe('toolu_1')
+  expect(during.approvals?.[0]?.input.command).toBe('pnpm install')
+
+  await $.session.end({ sessionId: 'self', reason: 'other', resume: { id: 'self' } })
+  expect(JSON.parse(calls.writes.at(-1)?.text ?? '{}').approvals).toEqual([])
+})
+
+test('a query without a call id, or an allowed call, writes nothing', async ($, on) => {
+  const calls = engine(on)
+  let decision: 'ask' | 'allow' = 'ask'
+  on('tool.check', () => ({ decision }))
+  await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
+  await $.tool.check({ tool: 'Bash', input: { command: 'ls' } })
+  decision = 'allow'
+  await $.tool.check({ tool: 'Bash', input: { command: 'ls' }, tool_use_id: 'toolu_2' })
+  await settle()
+  expect(calls.writes).toEqual([])
+})
