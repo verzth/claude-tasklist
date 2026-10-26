@@ -214,3 +214,20 @@ test('sessions whose process is gone are left out', () => {
   writeFileSync(join(dir, 'sessions', '1000.json'), JSON.stringify({ pid: 2 ** 22 + 12345, sessionId: 'eee', cwd: '/w', status: 'idle' }))
   assert.equal(scan({ config: dir, pidCheck: true }).sessions.length, 0)
 })
+
+test('the watcher keeps running with its stdin closed, and prints the sessions at once', async () => {
+  const { spawn } = await import('node:child_process')
+  const { fileURLToPath } = await import('node:url')
+  const dir = config([{ sessionId: 'fff', cwd: '/w', status: 'busy', transcript: [prompt('go', 0)] }])
+  const script = fileURLToPath(new URL('../../bridge/watch.mjs', import.meta.url))
+  const child = spawn(process.execPath, [script, '--config', dir, '--every', '200', '--no-pid-check'], { stdio: ['ignore', 'pipe', 'pipe'] })
+  let out = ''
+  child.stdout.on('data', d => (out += d))
+  await new Promise(r => setTimeout(r, 1200))
+  const alive = child.exitCode === null
+  child.kill('SIGTERM')
+  await new Promise(r => child.once('exit', r))
+  assert.equal(alive, true, 'still running after a second')
+  const first = JSON.parse(out.split('\n')[0])
+  assert.deepEqual(first.sessions.map(s => s.sessionId), ['fff'])
+})
