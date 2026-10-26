@@ -15,7 +15,10 @@ import {
   nextHistory,
   NOTIFY_LABEL,
   NOTIFY_NEXT,
+  readShared,
   runningText,
+  sameShared,
+  sharedOf,
   shortPath,
   since,
   stepSummary,
@@ -45,6 +48,7 @@ let configDir = ''
 let ownId = ''
 const pending = new Map<string, LiveApproval>()
 let progressAt = 0
+let settingsAt = 0 // updatedAt of the shared settings this session last applied or wrote
 const OWN_PROGRESS = /(^|__)(update_plan|wrap_up)$/
 const MAX_TOASTS = 3
 
@@ -97,6 +101,7 @@ const reportLive = ($: EngineInterface) =>
 // ---------- scanning ----------
 
 async function applyScan($: EngineInterface, result: Scan) {
+  if (result.settings !== undefined) await applyShared($, result.settings)
   const previous = await read($, scanState)
   await update($, scanState, () => result)
   await update($, scanError, () => null)
@@ -171,7 +176,11 @@ async function rangeArgs($: EngineInterface): Promise<string[]> {
 
 async function setRange($: EngineInterface, hours: number) {
   await setPrefs($, x => ({ ...x, historyHours: hours }))
-  // The watcher was started with the old range: start it again, or scan once.
+  rescanForRange($)
+}
+
+/** The watcher was started with the old range: start it again, or scan once. */
+function rescanForRange($: EngineInterface) {
   if (watcher) {
     stopWatcher()
     startWatcher($)
@@ -215,6 +224,8 @@ async function signature($: EngineInterface): Promise<string> {
     const entries = await $.fs.list(`${dir}/${sub}`).catch(() => [])
     for (const e of entries) if (e.name.endsWith('.json')) parts.push(`${sub}/${e.name}:${e.mtimeMs}`)
   }
+  const settings = await $.fs.stat(await settingsPath($)).catch(() => undefined)
+  if (settings) parts.push(`settings:${settings.mtimeMs}`)
   return parts.sort().join('|')
 }
 
@@ -256,9 +267,55 @@ async function tick($: EngineInterface) {
 
 // ---------- prefs ----------
 
-async function setPrefs($: EngineInterface, fn: (p: Prefs) => Prefs) {
-  const next = await update($, prefs, p => fn({ ...DEFAULT_PREFS, ...p }))
+// Ignored cards, Clear list, Notify and the range are shared by every session through
+// <config>/tasklist/settings.json; which steps and sections are shown stays per session.
+
+const settingsPath = async ($: EngineInterface) => `${(await paths($)).configDir}/tasklist/settings.json`
+
+async function readSettingsFile($: EngineInterface) {
+  try {
+    const text = await $.fs.read(await settingsPath($))
+    return readShared(JSON.parse(typeof text === 'string' ? text : ''))
+  } catch {
+    return undefined
+  }
+}
+
+/** Settings another session wrote: take them over, unless this session has seen them already. */
+async function applyShared($: EngineInterface, raw: unknown) {
+  const shared = readShared(raw)
+  if (!shared || shared.updatedAt <= settingsAt) return
+  settingsAt = shared.updatedAt
+  const { updatedAt: _, ...fields } = shared
+  const before = { ...DEFAULT_PREFS, ...(await read($, prefs)) }
+  const next = await update($, prefs, p => ({ ...DEFAULT_PREFS, ...p, ...fields }))
   await $.store.set('prefs', next)
+  if (next.historyHours !== before.historyHours) $.clock.after(0, () => rescanForRange($))
+}
+
+async function writeSettings($: EngineInterface, p: Prefs, at: number) {
+  // Ignores of sessions that have ended are dropped, so the file stays small.
+  const live = (await read($, scanState))?.sessions
+  const ignored = live ? Object.fromEntries(Object.entries(p.ignored).filter(([id]) => live.some(s => s.sessionId === id))) : p.ignored
+  await $.fs.write(await settingsPath($), `${JSON.stringify({ ...sharedOf({ ...p, ignored }), updatedAt: at })}\n`)
+}
+
+async function setPrefs($: EngineInterface, fn: (p: Prefs) => Prefs) {
+  const before = { ...DEFAULT_PREFS, ...(await read($, prefs)) }
+  if (sameShared(before, fn(before))) {
+    const next = await update($, prefs, () => fn(before))
+    await $.store.set('prefs', next)
+    return
+  }
+  // A shared setting: start from the file as it is now, so a change another session made a moment ago is kept.
+  const disk = await readSettingsFile($)
+  const base = disk ? (({ updatedAt: _, ...fields }) => ({ ...before, ...fields }))(disk) : before
+  const next = fn(base)
+  const at = Math.max(await $.clock.now(), settingsAt + 1, (disk?.updatedAt ?? 0) + 1)
+  settingsAt = at
+  await update($, prefs, () => next)
+  await $.store.set('prefs', next)
+  await writeSettings($, next, at).catch(err => $.ui.log(`tasklist: could not save the shared settings: ${err instanceof Error ? err.message : String(err)}`))
 }
 
 // ---------- actions ----------
@@ -302,6 +359,13 @@ export const register: Register = on => {
     await $.command.register({ name: 'tasks', description: 'Open the Tasks pane: what every session needs from you (args: refresh)', immediate: true })
     const saved = (await $.store.get('prefs')) as Partial<Prefs> | undefined
     if (saved) await update($, prefs, () => ({ ...DEFAULT_PREFS, ...saved, showIgnored: false }))
+    const disk = await readSettingsFile($)
+    if (disk) await applyShared($, disk)
+    else if (saved) {
+      // Settings saved before they were shared: they become everyone's.
+      settingsAt = await $.clock.now()
+      await writeSettings($, await read($, prefs), settingsAt).catch(() => undefined)
+    }
 
     timer?.cancel()
     timer = $.clock.every(TICK_MS, () => void tick($).catch(() => undefined))

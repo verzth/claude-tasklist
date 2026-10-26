@@ -92,6 +92,8 @@ function engine(on: On) {
     clock,
     runs: [] as (readonly string[])[],
     writes: [] as { path: string; text: string }[],
+    /** Files fs.read finds; fs.write adds to them. */
+    files: {} as Record<string, string>,
     statusFiles: [{ name: '101.json', kind: 'file' as const, size: 10, mtimeMs: NOW, isLink: false }],
     scan: SCAN as { now: number; platform: string; errors: string[]; sessions: Record<string, unknown>[] },
     toasts: [] as string[],
@@ -119,8 +121,13 @@ function engine(on: On) {
       value: { exitCode: 0, stdout: isScan ? `${JSON.stringify(calls.scan)}\n` : '', stderr: '', isStdoutTruncated: false, isStderrTruncated: false },
     }
   })
+  on('fs.read', (_, e) => {
+    if (!(e.path in calls.files)) throw new Error(`ENOENT: ${e.path}`)
+    return { value: calls.files[e.path] as string }
+  })
   on('fs.write', (_, e) => {
     calls.writes.push({ path: e.path, text: e.text })
+    calls.files[e.path] = e.text
     return { value: undefined }
   })
   on('session.id', () => ({ value: 'self' }))
@@ -481,5 +488,89 @@ test('the Done range cycles 6 h, 24 h, 3 days, 7 days, and the watcher restarts 
   await ui.press({ key: 'done-range' })
   await ui.press({ key: 'done-range' })
   expect((await ui.find({ type: 'Button', key: 'done-range' }))?.props.label).toBe('Last 6 h')
+  await ui.unmount()
+})
+
+const SETTINGS = '/home/u/.claude/tasklist/settings.json'
+const savedSettings = (calls: { files: Record<string, string> }) => JSON.parse(calls.files[SETTINGS] ?? 'null')
+
+test('Clear list, Ignore and Notify are saved where every session reads them', async ($, on) => {
+  const calls = engine(on)
+  await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
+  await settle()
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+
+  await ui.press({ key: 'clear-done' })
+  expect(savedSettings(calls)?.clearedAt).toBe(NOW)
+  await ui.press({ key: 'ignore-release' })
+  expect(Object.keys(savedSettings(calls)?.ignored ?? {})).toEqual(['release'])
+  expect(savedSettings(calls)?.clearedAt, 'an ignore keeps the clear').toBe(NOW)
+  await ui.press({ key: 'notify' })
+  expect(savedSettings(calls)?.notify).toBe('important')
+
+  // Showing a section or the steps is this pane's own business.
+  const before = calls.files[SETTINGS]
+  await ui.press({ key: 'show-ignored' })
+  expect(calls.files[SETTINGS]).toBe(before)
+  await ui.unmount()
+})
+
+test('a list cleared in another session clears here too, with no refresh', async ($, on) => {
+  const calls = engine(on)
+  await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
+  await settle()
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  await settle()
+  expect(await ui.find({ type: 'Button', key: 'done-open-readme' })).toBeTruthy()
+
+  // Another session pressed Clear list and set Notify to off: the watcher's next line carries the file.
+  calls.scan = { ...calls.scan, settings: { ignored: {}, clearedAt: NOW, notify: 'off', historyHours: 24, updatedAt: NOW + 5 } } as typeof calls.scan
+  calls.push()
+  await settle()
+  expect(await ui.find({ type: 'Button', key: 'done-open-readme' })).toBeUndefined()
+  expect((await ui.find({ type: 'Button', key: 'notify' }))?.props.label).toBe('Notify: off')
+  await ui.unmount()
+})
+
+test('a session that starts later takes over the shared settings', async ($, on) => {
+  const calls = engine(on)
+  calls.files[SETTINGS] = JSON.stringify({ ignored: {}, clearedAt: NOW, notify: 'important', historyHours: 72, updatedAt: NOW - MIN })
+  await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
+  await settle()
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  await settle()
+  expect(await ui.find({ type: 'Button', key: 'done-open-readme' })).toBeUndefined()
+  expect((await ui.find({ type: 'Button', key: 'notify' }))?.props.label).toBe('Notify: needs you & finished')
+  expect(calls.spawned.at(-1)).toContain('72')
+  await ui.unmount()
+})
+
+test('a range picked in another session restarts the watcher with it', async ($, on) => {
+  const calls = engine(on)
+  await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
+  await settle()
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  await settle()
+  expect(calls.spawned.at(-1)).toContain('24')
+
+  calls.scan = { ...calls.scan, settings: { ignored: {}, clearedAt: 0, notify: 'all', historyHours: 168, updatedAt: NOW + 5 } } as typeof calls.scan
+  calls.push()
+  await settle()
+  await calls.clock.advance(1)
+  await calls.clock.settle()
+  await settle()
+  expect(calls.spawned.at(-1)).toContain('168')
+  await ui.unmount()
+})
+
+test('a malformed settings file changes nothing', async ($, on) => {
+  const calls = engine(on)
+  calls.files[SETTINGS] = JSON.stringify({ clearedAt: 'yesterday', notify: 'loud', historyHours: 5, updatedAt: NOW })
+  await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
+  await settle()
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  await settle()
+  expect(await ui.find({ type: 'Button', key: 'done-open-readme' })).toBeTruthy()
+  expect((await ui.find({ type: 'Button', key: 'notify' }))?.props.label).toBe('Notify: every step')
   await ui.unmount()
 })
