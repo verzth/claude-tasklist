@@ -93,13 +93,15 @@ function engine(on: On) {
     runs: [] as (readonly string[])[],
     writes: [] as { path: string; text: string }[],
     statusFiles: [{ name: '101.json', kind: 'file' as const, size: 10, mtimeMs: NOW, isLink: false }],
+    scan: SCAN as { now: number; platform: string; errors: string[]; sessions: Record<string, unknown>[] },
+    toasts: [] as string[],
   }
   on('fs.list', (_, e) => ({ value: String(e.path).endsWith('/sessions') ? calls.statusFiles : [] }))
   on('process.run', (_, e) => {
     calls.runs.push(e.argv)
     const isScan = String(e.argv[1] ?? '').endsWith('/bridge/scan.mjs')
     return {
-      value: { exitCode: 0, stdout: isScan ? `${JSON.stringify(SCAN)}\n` : '', stderr: '', isStdoutTruncated: false, isStderrTruncated: false },
+      value: { exitCode: 0, stdout: isScan ? `${JSON.stringify(calls.scan)}\n` : '', stderr: '', isStdoutTruncated: false, isStderrTruncated: false },
     }
   })
   on('fs.write', (_, e) => {
@@ -109,7 +111,10 @@ function engine(on: On) {
   on('session.id', () => ({ value: 'self' }))
   on('command.register', () => ({ value: { command: 'tasks' } }))
   on('ui.open', () => ({ value: { isPlaced: true } }))
-  on('ui.toast', () => ({ value: undefined }))
+  on('ui.toast', (_, e) => {
+    calls.toasts.push(String(e.text))
+    return { value: undefined }
+  })
   on('ui.log', () => ({ value: undefined }))
   on('session.start', (_, e) => ({ cwd: e.cwd }))
   return calls
@@ -251,4 +256,103 @@ test('a session whose status file changes is read again within seconds', async (
   await calls.clock.advance(2_000)
   await calls.clock.settle()
   expect(scans(), 'changed: scanned again').toBe(before + 1)
+})
+
+/** Another session changed: its status file is rewritten, and the next look at the files rescans. */
+async function sessionChanged(calls: ReturnType<typeof engine>, sessions: Record<string, unknown>[]) {
+  calls.scan = { ...calls.scan, sessions }
+  calls.statusFiles = [{ ...calls.statusFiles[0]!, mtimeMs: calls.statusFiles[0]!.mtimeMs + 1 }]
+  await calls.clock.advance(2_000)
+  await calls.clock.settle()
+}
+
+const withSession = (id: string, extra: Record<string, unknown>) =>
+  SCAN.sessions.map(s => (s.sessionId === id ? { ...s, ...extra } : s)) as Record<string, unknown>[]
+
+test('other sessions reaching a step, asking or finishing raise a toast; your own do not', async ($, on) => {
+  const calls = engine(on)
+  await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
+  await calls.clock.advance(2_000)
+  await calls.clock.settle()
+  expect(calls.toasts, 'the first scan is the baseline').toEqual([])
+
+  await sessionChanged(calls, [
+    ...withSession('nightly', {
+      plan: [
+        { content: 'Reproduce the timeout', status: 'completed' },
+        { content: 'Write the failing test', status: 'in_progress' },
+      ],
+    }).map(s => (s.sessionId === 'self' ? { ...s, plan: [{ content: 'Something else', status: 'in_progress' }] } : s)),
+    session('deploy', { name: 'Deploy', wrap: { recap: 'Built.', ask: 'Ship it?', blocked: false, actions: [], at: NOW } }),
+  ])
+  expect(calls.toasts).toEqual(['Deploy asks you: Ship it?', 'Nightly sync timeout · step 2/2: Write the failing test'])
+
+  calls.toasts = []
+  await sessionChanged(
+    calls,
+    withSession('nightly', { status: 'idle', wrap: { recap: 'Fixed the timeout.', blocked: false, actions: [], at: NOW } }),
+  )
+  expect(calls.toasts).toEqual(['✓ Nightly sync timeout finished: Fixed the timeout.'])
+})
+
+test('Notify cycles from every step to needs-you-and-finished to off', async ($, on) => {
+  const calls = engine(on)
+  await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
+  await settle()
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  expect((await ui.find({ type: 'Button', key: 'notify' }))?.props.label).toBe('Notify: every step')
+  await ui.press({ key: 'notify' })
+  expect((await ui.find({ type: 'Button', key: 'notify' }))?.props.label).toBe('Notify: needs you & finished')
+  await ui.unmount()
+  await calls.clock.advance(2_000)
+  await calls.clock.settle()
+  calls.toasts = []
+
+  await sessionChanged(
+    calls,
+    withSession('nightly', { plan: [{ content: 'Reproduce the timeout', status: 'completed' }, { content: 'Write the failing test', status: 'in_progress' }] }),
+  )
+  expect(calls.toasts, 'a step is not announced').toEqual([])
+})
+
+test('the band shows what is running when nothing needs you, and the pane shows the tool in flight', async ($, on) => {
+  const calls = engine(on)
+  calls.scan = {
+    ...SCAN,
+    sessions: [
+      session('build', {
+        name: 'Build',
+        status: 'busy',
+        promptAt: NOW - MIN,
+        plan: [
+          { content: 'Compile', status: 'completed' },
+          { content: 'Run the tests', status: 'in_progress' },
+        ],
+        unanswered: [{ id: 'b1', name: 'Bash', input: { command: 'pnpm test', description: 'Run the unit tests' }, at: NOW }],
+      }),
+    ],
+  }
+  on('ui.render', { component: 'AbovePrompt' }, ($, e) => {
+    const { Box } = $.ui.resolve(e)
+    return <Box />
+  })
+  await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
+  await settle()
+  const band = await $.ui.mount({ ...BAND, surface: 'desktop' })
+  expect((await band.find({ type: 'Text', text: /running/ }))?.text).toBe('● 1 running · Build: step 2/2: Run the tests')
+  await band.unmount()
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  expect((await ui.find({ type: 'Text', text: /▸/ }))?.text).toBe('▸ Bash · Run the unit tests')
+  await ui.unmount()
+})
+
+test('a step this session reaches is written at once for the other sessions', async ($, on) => {
+  const calls = engine(on)
+  on('tool.call', () => ({ result: { content: [] } }))
+  await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
+  await $.tool.call({ tool: 'mcp__ccd_turn__update_plan', advance: true })
+  await settle()
+  const last = JSON.parse(calls.writes.at(-1)?.text ?? '{}')
+  expect(calls.writes.at(-1)?.path).toBe('/home/u/.claude/tasklist/live/self.json')
+  expect(last.progressAt).toBeGreaterThan(0)
 })

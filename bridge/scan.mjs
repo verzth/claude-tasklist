@@ -238,6 +238,7 @@ function scanSession(config, status) {
   const live = readJson(join(config, 'tasklist', 'live', `${status.sessionId}.json`))
   return {
     sessionId: status.sessionId,
+    transcript: path,
     hostSessionId: typeof status.hostSessionId === 'string' ? status.hostSessionId : undefined,
     pid: status.pid,
     name: clip(status.name, 120),

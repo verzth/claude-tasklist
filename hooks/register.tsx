@@ -6,9 +6,13 @@ import {
   ago,
   bandText,
   buildView,
+  changes,
   clock,
   continueUrl,
   DEFAULT_PREFS,
+  NOTIFY_LABEL,
+  NOTIFY_NEXT,
+  runningText,
   shortPath,
   since,
   stepSummary,
@@ -36,6 +40,9 @@ let home = ''
 let configDir = ''
 let ownId = ''
 const pending = new Map<string, LiveApproval>()
+let progressAt = 0
+const OWN_PROGRESS = /(^|__)(update_plan|wrap_up)$/
+const MAX_TOASTS = 3
 
 const DECISION = { text: 'DECISION', color: 'suggestion' }
 const KIND_LABEL: Record<string, { text: string; color: string }> = {
@@ -75,7 +82,8 @@ function slim(input: unknown): Record<string, unknown> {
 async function writeLive($: EngineInterface) {
   if (!ownId) return
   const { configDir: dir } = await paths($)
-  const body = { sessionId: ownId, approvals: [...pending.values()], updatedAt: await $.clock.now() }
+  // progressAt changes the file whenever this session's steps move, which other sessions watch.
+  const body = { sessionId: ownId, approvals: [...pending.values()], progressAt, updatedAt: await $.clock.now() }
   await $.fs.write(`${dir}/tasklist/live/${ownId}.json`, `${JSON.stringify(body)}\n`)
 }
 
@@ -93,7 +101,9 @@ async function runScan($: EngineInterface) {
       const line = run.stdout.trim().split('\n').at(-1) ?? ''
       if (run.exitCode !== 0 || !line) throw new Error(run.stderr.trim().split('\n').at(-1) || `exit code ${run.exitCode}`)
       const result = JSON.parse(line) as Scan
+      const previous = await read($, scanState)
       await update($, scanState, () => result)
+      if (previous) await announce($, previous, result)
       await update($, scanError, () => null)
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err)
@@ -121,9 +131,33 @@ async function signature($: EngineInterface): Promise<string> {
   return parts.sort().join('|')
 }
 
+/** Toasts for what changed in other sessions since the last scan. */
+async function announce($: EngineInterface, before: Scan, after: Scan) {
+  const p = { ...DEFAULT_PREFS, ...(await read($, prefs)) }
+  const me = await read($, selfId)
+  const was = buildView(before.sessions, p, me, before.now).all
+  const now = buildView(after.sessions, p, me, after.now).all
+  const lines = changes(was, now, p)
+  for (const line of lines.slice(0, MAX_TOASTS)) $.ui.toast(line)
+  if (lines.length > MAX_TOASTS) $.ui.toast(`…and ${lines.length - MAX_TOASTS} more updates in the Tasks pane`)
+}
+
+/** While the pane is open, a working session's transcript changing (a tool started or ended) is news too. */
+async function transcriptSignature($: EngineInterface): Promise<string> {
+  if (!isOpen) return ''
+  const scan = await read($, scanState)
+  const parts: string[] = []
+  for (const s of scan?.sessions ?? []) {
+    if (s.status === 'idle' || !s.transcript) continue
+    const st = await $.fs.stat(s.transcript).catch(() => undefined)
+    if (st) parts.push(`${s.sessionId}:${st.mtimeMs}`)
+  }
+  return parts.join('|')
+}
+
 async function tick($: EngineInterface) {
   if (scanning) return
-  const sig = await signature($)
+  const sig = `${await signature($)}#${await transcriptSignature($)}`
   const changed = sig !== lastSignature
   lastSignature = sig
   const now = await $.clock.now()
@@ -229,6 +263,11 @@ export const register: Register = on => {
       return await next(e)
     } finally {
       if (pending.delete(e.tool_use_id)) reportLive($)
+      // A step reached or a turn wrapped up: tell the other sessions now, not at their next poll.
+      else if (e.agentId === undefined && OWN_PROGRESS.test(e.tool)) {
+        progressAt = Date.now()
+        reportLive($)
+      }
     }
   })
 
@@ -276,11 +315,13 @@ export const register: Register = on => {
     // This session's own asks are on screen already.
     const others = view?.attention.filter(i => !i.isSelf) ?? []
     const text = bandText(others)
+    const running = text ? undefined : runningText(view?.running ?? [])
     return (
       <Box key="tasklist-band" flexDirection="row" flexWrap="wrap" alignItems="center" columnGap={1} rowGap={1}>
         {previous}
         <Button key="open-tasks" label={others.length ? `Tasks ${others.length}` : 'Tasks'} onPress={() => void openPane($)} />
         {text ? <Text color="warning">{`● ${text}`}</Text> : null}
+        {running ? <Text color="success">{`● ${running}`}</Text> : null}
       </Box>
     )
   })
@@ -403,6 +444,11 @@ export const register: Register = on => {
               )
             : null}
           {!sum && i.body ? <Text dimColor>{i.body}</Text> : null}
+          {i.activity ? (
+            <Text color="suggestion" size="footnote" wrap="truncate-end">
+              {`▸ ${i.activity}`}
+            </Text>
+          ) : null}
           <Box flexDirection="row" columnGap={1}>
             {i.isSelf ? null : <Button key={`open-${i.sessionId}`} label="Open session →" onPress={open(i)} />}
             {sum ? (
@@ -527,7 +573,10 @@ export const register: Register = on => {
               {scan ? `${count} session${count === 1 ? '' : 's'} on this machine · updated ${clock(scan.now)}` : 'Reading sessions…'}
             </Text>
           </Box>
-          <Button key="refresh" label={busy ? 'Refreshing…' : '↻ Refresh'} onPress={() => void runScan($)} />
+          <Box flexDirection="row" columnGap={1}>
+            <Button key="notify" plain label={NOTIFY_LABEL[p.notify]} onPress={() => void setPrefs($, x => ({ ...x, notify: NOTIFY_NEXT[x.notify] }))} />
+            <Button key="refresh" label={busy ? 'Refreshing…' : '↻ Refresh'} onPress={() => void runScan($)} />
+          </Box>
         </Box>
         <Box flexDirection="row" flexWrap="wrap" columnGap={1} rowGap={1}>
           {tabs.map(([t, label, n]) => (
@@ -549,7 +598,7 @@ export const register: Register = on => {
           allSection()
         )}
         <Text dimColor size="footnote">
-          {`Sessions on this machine. Refreshes as soon as a session changes, and every ${BUSY_EVERY_MS / 1000} s while one is working. Nothing is sent to a model.`}
+          {`Sessions on this machine. Follows every session as it changes: a new step, a tool starting, a question, a finish. Nothing is sent to a model.`}
         </Text>
       </Box>
     )
