@@ -49,6 +49,7 @@ let ownId = ''
 const pending = new Map<string, LiveApproval>()
 let progressAt = 0
 let settingsAt = 0 // updatedAt of the shared settings this session last applied or wrote
+let demoDir: string | undefined // `/tasks demo`: made-up sessions instead of the real ones
 const OWN_PROGRESS = /(^|__)(update_plan|wrap_up)$/
 const MAX_TOASTS = 3
 
@@ -171,7 +172,7 @@ function startWatcher($: EngineInterface) {
 /** How far back the scanner reads finished tasks: the person's pick in Done recently. */
 async function rangeArgs($: EngineInterface): Promise<string[]> {
   const h = (await read($, prefs)).historyHours || 24
-  return ['--history-hours', String(h)]
+  return ['--history-hours', String(h), ...(demoDir ? ['--config', demoDir, '--no-pid-check'] : [])]
 }
 
 async function setRange($: EngineInterface, hours: number) {
@@ -229,9 +230,27 @@ async function signature($: EngineInterface): Promise<string> {
   return parts.sort().join('|')
 }
 
+/** The demo is shown whole: what was ignored or cleared in the real list does not apply to it. */
+const forView = (p: Prefs): Prefs => (demoDir ? { ...p, ignored: {}, clearedAt: 0 } : p)
+
+/** Turns the demo on or off; the sessions are read again from where they now come from. */
+async function toggleDemo($: EngineInterface): Promise<string> {
+  if (demoDir) {
+    demoDir = undefined
+  } else {
+    const dir = `${(await paths($)).configDir}/tasklist/demo`
+    const run = await $.process.run(['node', `${$.plugin.root}/bridge/demo.mjs`, dir], { timeoutMs: SCAN_TIMEOUT_MS })
+    if (run.exitCode !== 0) return `Could not write the demo sessions: ${run.stderr.trim().split('\n').at(-1) || `exit code ${run.exitCode}`}`
+    demoDir = dir
+  }
+  await update($, scanState, () => null) // no toasts for the switch itself
+  rescanForRange($)
+  return demoDir ? 'The Tasks pane shows made-up demo sessions. /tasks demo again shows yours.' : 'The Tasks pane shows your sessions again.'
+}
+
 /** Toasts for what changed in other sessions since the last scan. */
 async function announce($: EngineInterface, before: Scan, after: Scan) {
-  const p = { ...DEFAULT_PREFS, ...(await read($, prefs)) }
+  const p = forView({ ...DEFAULT_PREFS, ...(await read($, prefs)) })
   const me = await read($, selfId)
   const was = buildView(before.sessions, p, me, before.now).all
   const now = buildView(after.sessions, p, me, after.now).all
@@ -307,6 +326,12 @@ async function setPrefs($: EngineInterface, fn: (p: Prefs) => Prefs) {
     await $.store.set('prefs', next)
     return
   }
+  const probe = fn(before)
+  if (demoDir && (probe.clearedAt !== before.clearedAt || JSON.stringify(probe.ignored) !== JSON.stringify(before.ignored))) {
+    // The demo's cards are made up: hiding them must not change the real list's settings.
+    $.ui.toast('Ignore and Clear list are off in the demo.')
+    return
+  }
   // A shared setting: start from the file as it is now, so a change another session made a moment ago is kept.
   const disk = await readSettingsFile($)
   const base = disk ? (({ updatedAt: _, ...fields }) => ({ ...before, ...fields }))(disk) : before
@@ -321,6 +346,10 @@ async function setPrefs($: EngineInterface, fn: (p: Prefs) => Prefs) {
 // ---------- actions ----------
 
 async function openSession($: EngineInterface, item: Item) {
+  if (demoDir) {
+    $.ui.toast(`"${item.name}" is a demo session. /tasks demo shows your own sessions again.`)
+    return
+  }
   const url = continueUrl(item)
   if (!url) {
     $.ui.toast(`"${item.name}" runs outside the Desktop app, so there is no session to jump to.`)
@@ -356,7 +385,7 @@ export const register: Register = on => {
     ownId = await $.session.id()
     await update($, selfId, () => ownId)
     pending.clear()
-    await $.command.register({ name: 'tasks', description: 'Open the Tasks pane: what every session needs from you (args: refresh)', immediate: true })
+    await $.command.register({ name: 'tasks', description: 'Open the Tasks pane: what every session needs from you (args: refresh, demo)', immediate: true })
     const saved = (await $.store.get('prefs')) as Partial<Prefs> | undefined
     if (saved) await update($, prefs, () => ({ ...DEFAULT_PREFS, ...saved, showIgnored: false }))
     const disk = await readSettingsFile($)
@@ -437,6 +466,11 @@ export const register: Register = on => {
   })
 
   on('command.run', { command: 'tasks' }, async ($, e) => {
+    if (e.args.trim() === 'demo') {
+      const text = await toggleDemo($)
+      await openPane($)
+      return { text }
+    }
     if (e.args.trim() === 'refresh') {
       await runScan($)
       const err = await read($, scanError)
@@ -464,7 +498,7 @@ export const register: Register = on => {
     const scan = await read($, scanState)
     const p = await read($, prefs)
     const me = await read($, selfId)
-    const view = scan ? buildView(scan.sessions, p, me, scan.now) : undefined
+    const view = scan ? buildView(scan.sessions, forView({ ...DEFAULT_PREFS, ...p }), me, scan.now) : undefined
     // This session's own asks are on screen already.
     const others = view?.attention.filter(i => !i.isSelf) ?? []
     const text = bandText(others)
@@ -496,7 +530,7 @@ export const register: Register = on => {
     const me = await read($, selfId)
     const busy = await read($, refreshing)
     const now = scan?.now ?? (await $.clock.now())
-    const view = buildView(scan?.sessions ?? [], p, me, now)
+    const view = buildView(scan?.sessions ?? [], forView(p), me, now)
     const width = Math.max(240, Math.min(900, e.props.bodyColumns * 9))
 
     const setTab = (t: Tab) => () => void update($, tab, () => t)
@@ -752,7 +786,9 @@ export const register: Register = on => {
               Tasks
             </Text>
             <Text dimColor size="caption">
-              {scan ? `${count} session${count === 1 ? '' : 's'} on this machine · updated ${clock(scan.now)}` : 'Reading sessions…'}
+              {scan
+                ? `${count}${demoDir ? ' demo' : ''} session${count === 1 ? '' : 's'}${demoDir ? '' : ' on this machine'} · updated ${clock(scan.now)}`
+                : 'Reading sessions…'}
             </Text>
           </Box>
           <Box flexDirection="row" columnGap={1}>

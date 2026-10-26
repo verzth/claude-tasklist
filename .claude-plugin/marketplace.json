@@ -12,7 +12,7 @@
       "name": "tasklist",
       "source": "./",
       "description": "Tasks pane: what every session on this machine needs from you, what is running and what finished.",
-      "version": "0.6.0"
+      "version": "0.6.1"
     }
   ]
 }

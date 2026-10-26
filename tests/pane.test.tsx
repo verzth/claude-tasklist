@@ -1,5 +1,5 @@
 import { expect, mock, test } from 'claude-code/testing'
-import type { On } from 'claude-code'
+import type { CommandRunInput, On } from 'claude-code'
 
 const PANE = {
   plugin: 'tasklist',
@@ -607,5 +607,30 @@ test('a plain reply that asks something is a decision; one that does not is done
   // Ignore holds until the session replies again.
   await ui.press({ key: 'ignore-billing' })
   expect((await ui.find({ type: 'Button', key: 'tab-overview' }))?.props.label).toBe('Needs you 3')
+  await ui.unmount()
+})
+
+// What the person typing `/tasks demo` at the prompt sends.
+const demoCommand = { command: 'tasks', args: 'demo', origin: { kind: 'composer' }, presentation: { isFullscreen: false, columns: 80 } } as unknown as CommandRunInput
+
+test('/tasks demo reads made-up sessions, and leaves the real settings alone', async ($, on) => {
+  const calls = engine(on)
+  await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
+  await settle()
+  const reply = await $.command.run(demoCommand)
+  expect(String(reply?.text)).toMatch(/demo sessions/)
+  expect(calls.runs.some(a => String(a[1]).endsWith('/bridge/demo.mjs') && a[2] === '/home/u/.claude/tasklist/demo')).toBe(true)
+  await settle()
+  expect(calls.spawned.at(-1)).toEqual(expect.arrayContaining(['--config', '/home/u/.claude/tasklist/demo', '--no-pid-check']))
+
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  await settle()
+  await ui.press({ key: 'clear-done' })
+  expect(calls.files[SETTINGS], 'Clear list writes nothing in the demo').toBeUndefined()
+  expect(calls.toasts.at(-1)).toMatch(/off in the demo/)
+
+  await $.command.run(demoCommand)
+  await settle()
+  expect(calls.spawned.at(-1)).not.toContain('--no-pid-check')
   await ui.unmount()
 })
