@@ -2,7 +2,7 @@
 
 A pane beside the chat that lists every Claude Code session on this machine, sorted by what it needs from you:
 
-- **Needs you**: a session waiting for your approval (a command, a file edit, a plan), a decision (a question it asked, or the next-step box it ended its turn with), or a session that says it is blocked without you. Each card shows what is asked, why, which session and folder, and how long it has waited.
+- **Needs you**: a session waiting for your approval (a command, a file edit, a plan), a decision (a question it asked, the next-step box it ended its turn with, or a reply that asks you something or hands a decision back), or a session that says it is blocked without you. Each card shows what is asked, why, which session and folder, and how long it has waited.
 - **Running**: sessions that are working, with their task list (steps done, the current step, what comes next, a progress bar) and the tool call in flight right now, such as `▸ Bash · Run the unit tests`.
 - **Done recently**: the tasks finished in the last 24 hours, one row per request you typed (a session that did three things today shows three), with what you asked, which session, and its recap. The range can be set to 6 hours, 24 hours, 3 days or 7 days.
 - **All**: every session and its state.
@@ -61,15 +61,16 @@ Other plugins can draw in the same band above the prompt. Plugins that follow th
 | --- | --- |
 | Sessions | `~/.claude/sessions/<pid>.json`, the small status file every running session writes (name, folder, busy or idle). Sessions whose process has ended, and new sessions with nothing typed yet, are left out. |
 | Tasks and steps | The session's transcript (`~/.claude/projects/…/<session>.jsonl`): each request you typed starts a task, and its task list is replayed from the session's own updates. A background task's notification continues the task it belongs to. The first read goes back as far as Done recently reaches (at most 48 MB of transcript for a day or less, 160 MB for longer); after that, only what was appended is read. |
-| Decision | The next-step box a turn ended with (a question with answer buttons), or a question the session is waiting on (`AskUserQuestion`). |
+| Decision | The next-step box a turn ended with (a question with answer buttons), a question the session is waiting on (`AskUserQuestion`), or a plain reply that asks something: a question in its last lines, or wording that hands a decision back, such as *decide*, *needs your go-ahead*, *let me know*, *keputusan* or *tolong konfirmasi*. |
 | Blocked | A turn that ended saying it cannot go on without you. |
 | Running tool | The last tool call in the transcript that has no result yet. |
 | Approval | Reported by each session's own copy of this plugin: when a tool call has to wait for your permission, the session writes it to `~/.claude/tasklist/live/<session>.json` and clears it once the call is answered or the turn ends. A terminal session waiting on a dialog is read from its status file. |
-| Done | Each finished request that kept a task list or ended with a next-step box, with its recap (or the last thing the session said). Short exchanges answered in plain chat are left out. Each session keeps up to 20 tasks per day of the range, 100 at most. |
+| Done | Each finished request the session answered, with its recap from the next-step box, or the start of its reply. Each session keeps up to 40 tasks per day of the range, 150 at most. |
 
 ### Limits
 
 - Approvals, and step changes the moment they happen, come only from sessions that have this plugin loaded. A session started before you installed it shows them after `/reload-plugins`; until then its steps still show, within a few seconds.
+- A plain reply counts as asking by its wording alone, so now and then a reply that only mentions a decision shows up in Needs you. **Ignore** hides it until the session replies again.
 - After you approve a long-running command, its card stays until the command finishes: the plugin hears about the call again only when it ends.
 - `CLAUDE_CONFIG_DIR` is honoured when it is set; otherwise `~/.claude` is read.
 

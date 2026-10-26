@@ -42,7 +42,7 @@ export type ScannedSession = {
   prompt?: string
   plan?: PlanItem[] | null
   wrap?: Wrap | null
-  lastText?: { text?: string; at?: number }
+  lastText?: { text?: string; at?: number; ask?: string }
   unanswered?: ToolUse[]
   lastAt?: number
   approvals: LiveApproval[]
@@ -57,7 +57,7 @@ export type PastTask = {
   prompt?: string
   plan?: PlanItem[] | null
   wrap?: Wrap | null
-  lastText?: { text?: string; at?: number }
+  lastText?: { text?: string; at?: number; ask?: string }
   endAt?: number
 }
 
