@@ -186,7 +186,7 @@ test('Ignore hides a card until the session asks something new; Clear list empti
 
   await ui.press({ key: 'clear-done' })
   expect(await ui.find({ type: 'Button', key: 'done-open-readme' })).toBeUndefined()
-  expect(await ui.find({ type: 'Text', text: /Nothing finished since/ })).toBeTruthy()
+  expect(await ui.find({ type: 'Text', text: /since the list was cleared/ })).toBeTruthy()
   await ui.unmount()
 })
 
@@ -450,5 +450,36 @@ test('Done lists every task of the last day, by what was asked, ten at a time', 
   expect((await ui.find({ type: 'Button', key: 'done-more' }))?.props.label).toBe('Show 2 more')
   await ui.press({ key: 'done-more' })
   expect(await ui.find({ type: 'Text', text: 'Recap 11' })).toBeTruthy()
+  await ui.unmount()
+})
+
+test('the Done range cycles 6 h, 24 h, 3 days, 7 days, and the watcher restarts with it', async ($, on) => {
+  const calls = engine(on)
+  // A task finished two days ago: outside 24 h, inside 3 days.
+  calls.scan = {
+    ...SCAN,
+    sessions: [
+      session('old2', {
+        name: 'Two days ago',
+        history: [{ promptAt: NOW - 49 * 60 * MIN, prompt: 'Old ask', wrap: { recap: 'Old recap', blocked: false, actions: [] }, endAt: NOW - 48 * 60 * MIN }],
+      }),
+    ],
+  }
+  await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  await settle()
+  expect((await ui.find({ type: 'Button', key: 'done-range' }))?.props.label).toBe('Last 24 h')
+  expect(calls.spawned.at(-1)).toContain('24')
+  expect(await ui.find({ type: 'Text', text: 'Old recap' })).toBeUndefined()
+
+  await ui.press({ key: 'done-range' })
+  await settle()
+  expect((await ui.find({ type: 'Button', key: 'done-range' }))?.props.label).toBe('Last 3 days')
+  expect(calls.spawned.at(-1)?.slice(-2)).toEqual(['--history-hours', '72'])
+  expect(await ui.find({ type: 'Text', text: 'Old recap' }), 'two days back is inside 3 days').toBeTruthy()
+
+  await ui.press({ key: 'done-range' })
+  await ui.press({ key: 'done-range' })
+  expect((await ui.find({ type: 'Button', key: 'done-range' }))?.props.label).toBe('Last 6 h')
   await ui.unmount()
 })

@@ -2,10 +2,14 @@
 
 import type { Item, Kind, LiveApproval, Notify, PlanItem, Prefs, ScannedSession, ToolUse } from '../types'
 
-export const DONE_FOR_MS = 24 * 60 * 60 * 1000 // Done recently keeps a finish for a day
+const HOUR = 60 * 60 * 1000
+/** The ranges Done recently cycles through, in hours. */
+export const HISTORY_CHOICES = [6, 24, 72, 168]
+export const historyLabel = (h: number) => (h < 48 ? `${h} h` : `${Math.round(h / 24)} days`)
+export const nextHistory = (h: number) => HISTORY_CHOICES[(HISTORY_CHOICES.indexOf(h) + 1) % HISTORY_CHOICES.length] ?? 24
 const ATTENTION: Kind[] = ['approval', 'decision', 'blocked']
 
-export const DEFAULT_PREFS: Prefs = { ignored: {}, clearedAt: 0, showIgnored: false, expanded: {}, folded: {}, notify: 'all' }
+export const DEFAULT_PREFS: Prefs = { ignored: {}, clearedAt: 0, showIgnored: false, expanded: {}, folded: {}, notify: 'all', historyHours: 24 }
 
 const firstLine = (s: unknown, n = 160) => {
   if (typeof s !== 'string') return undefined
@@ -197,7 +201,7 @@ export function buildView(sessions: ScannedSession[], prefs: Prefs, selfId: stri
     running: all.filter(i => i.kind === 'running').sort(newest),
     // Every task finished in the last day, the current one of each session and the ones before it.
     done: [...all.filter(i => i.kind === 'done'), ...past]
-      .filter(i => (i.at ?? 0) > prefs.clearedAt && now - (i.at ?? 0) < DONE_FOR_MS)
+      .filter(i => (i.at ?? 0) > prefs.clearedAt && now - (i.at ?? 0) < (prefs.historyHours || 24) * HOUR)
       .sort(newest),
     all: [...all].sort(newest),
   }

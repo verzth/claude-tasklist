@@ -4,7 +4,7 @@ A pane beside the chat that lists every Claude Code session on this machine, sor
 
 - **Needs you**: a session waiting for your approval (a command, a file edit, a plan), a decision (a question it asked, or the next-step box it ended its turn with), or a session that says it is blocked without you. Each card shows what is asked, why, which session and folder, and how long it has waited.
 - **Running**: sessions that are working, with their task list (steps done, the current step, what comes next, a progress bar) and the tool call in flight right now, such as `▸ Bash · Run the unit tests`.
-- **Done recently**: every task finished in the last day, one row per request you typed (a session that did three things today shows three), with what you asked, which session, and its recap.
+- **Done recently**: every task finished in the last 24 hours (or 6 hours, 3 days, 7 days: **Last …** picks), one row per request you typed (a session that did three things today shows three), with what you asked, which session, and its recap.
 - **All**: every session and its state.
 
 **Open session →** jumps to that session in the Claude desktop app. A button above the prompt, **Tasks N**, shows in every session how many sessions need you and which one is most urgent; when nothing does, the line beside it says what is running (`● 2 running · Build: step 2/4: Run the tests`). So you can stay in one chat and still follow the others.
@@ -37,6 +37,7 @@ Requires Node.js 18 or newer on `PATH`: the session scan runs as a small Node sc
 | **Open session →** | Opens that session in the desktop app (`claude://code/continue?session=…`). Sessions started in a terminal have no such link. |
 | **Ignore** | Hides a Needs-you card until that session asks something new: a new question, approval or blocker brings it back. **N ignored · Show** lists the hidden ones, with **Unignore**. |
 | **Clear list** | Empties Done recently. A session that finishes again shows up anew. |
+| **Last 24 h** | How far back Done recently reaches: cycles 6 h → 24 h → 3 days → 7 days. A longer range reads each transcript again, further back, once. |
 | **Show steps / Hide steps** | Shows a running session's whole task list or only its current step. |
 | **↻ Refresh** | Reads the sessions again now. |
 | **Notify: …** | Cycles the toasts about other sessions: every step → needs you & finished → off. |
@@ -52,12 +53,12 @@ While the pane is closed, the button above the prompt is kept current by a one-s
 | Item | Source |
 | --- | --- |
 | Sessions | `~/.claude/sessions/<pid>.json`, the small status file every running session writes (name, folder, busy or idle). Sessions whose process has ended, and new sessions with nothing typed yet, are left out. |
-| Tasks and steps | The session's transcript (`~/.claude/projects/…/<session>.jsonl`): each request you typed starts a task, and its task list is replayed from the session's own updates. A background task's notification continues the task it belongs to. The first read goes back about a day (at most 48 MB); after that only what was appended is read. |
+| Tasks and steps | The session's transcript (`~/.claude/projects/…/<session>.jsonl`): each request you typed starts a task, and its task list is replayed from the session's own updates. A background task's notification continues the task it belongs to. The first read goes back as far as Done recently reaches (at most 48 MB for a day or less, 160 MB for longer); after that only what was appended is read. |
 | Decision | The next-step box a turn ended with (a question with answer buttons), or a question the session is waiting on (`AskUserQuestion`). |
 | Blocked | A turn that ended saying it cannot go on without you. |
 | Running tool | The last tool call in the transcript that has no result yet. |
 | Approval | Reported by each session's own copy of this plugin: when a tool call has to wait for your permission, the session writes it to `~/.claude/tasklist/live/<session>.json` and clears it once the call is answered or the turn ends. A terminal session waiting on a dialog is read from its status file. |
-| Done | Each finished task: its recap from the next-step box, or the last thing the session said. Kept for a day; 10 are shown, the rest behind **Show more**. |
+| Done | Each finished task: its recap from the next-step box, or the last thing the session said. Kept for the range picked (24 hours unless changed); 10 are shown, the rest behind **Show more**. |
 
 ### Limits
 
