@@ -1,0 +1,373 @@
+// Reads what Claude Code already writes on this machine: the status file of every
+// running session, its transcript, and the approvals this plugin's hooks report.
+// Each transcript is read once, then only what was appended since (the state per
+// session is kept in memory by watch.mjs, on disk by scan.mjs), and remembered as
+// tasks: one per prompt, with its task list, next-step box and last words.
+//
+// Sources, all local and read-only:
+//   <config>/sessions/<pid>.json             status file per running session
+//   <config>/projects/<slug>/<id>.jsonl      transcript
+//   <config>/tasklist/live/<id>.json         approvals and progress reported by the mod
+// Written: <config>/tasklist/cache/<id>.json, where scan.mjs keeps its place per transcript.
+
+import {
+  closeSync,
+  existsSync,
+  mkdirSync,
+  openSync,
+  readdirSync,
+  readFileSync,
+  readSync,
+  renameSync,
+  statSync,
+  unlinkSync,
+  writeFileSync,
+} from 'node:fs'
+import { homedir } from 'node:os'
+import { join } from 'node:path'
+
+export const HISTORY_MS = 24 * 60 * 60 * 1000 // finished tasks are kept for a day
+const HISTORY_MAX = 20 // per session
+const BACKFILL_MAX = 48 << 20 // the first read of a transcript goes back at most this far
+const CHUNK = 2 << 20
+const TEXT_MAX = 600
+const INPUT_KEYS = 8
+const PENDING_MAX = 10
+const STATE_V = 2
+const CACHE_STALE_MS = 2 * 24 * 60 * 60 * 1000
+
+const PLAN_TOOL = /(^|__)update_plan$/
+const WRAP_TOOL = /(^|__)wrap_up$/
+
+export const defaultConfig = () => process.env.CLAUDE_CONFIG_DIR || join(homedir(), '.claude')
+
+export const clip = (s, n = TEXT_MAX) => {
+  if (typeof s !== 'string') return undefined
+  const t = s.trim()
+  return t.length > n ? `${t.slice(0, n - 1)}…` : t
+}
+
+function readJson(path) {
+  try {
+    return JSON.parse(readFileSync(path, 'utf8'))
+  } catch {
+    return undefined
+  }
+}
+
+function isAlive(pid) {
+  try {
+    process.kill(pid, 0)
+    return true
+  } catch (err) {
+    return err?.code === 'EPERM' // alive, owned by someone else
+  }
+}
+
+/** Where a session's transcript is: the folder named after its cwd, else any project folder. */
+function transcriptPath(config, session) {
+  const projects = join(config, 'projects')
+  const file = `${session.sessionId}.jsonl`
+  const direct = join(projects, String(session.cwd ?? '').replace(/[^A-Za-z0-9]/g, '-'), file)
+  if (existsSync(direct)) return direct
+  try {
+    for (const dir of readdirSync(projects)) {
+      const p = join(projects, dir, file)
+      if (existsSync(p)) return p
+    }
+  } catch {}
+  return undefined
+}
+
+// ---------- reading a transcript, line by line ----------
+
+const blocks = m => (Array.isArray(m?.message?.content) ? m.message.content : [])
+const at = m => (m?.timestamp ? Date.parse(m.timestamp) : undefined)
+
+/** A message the person (or another session, or a notification) sent: it starts a turn. */
+export function isPrompt(m) {
+  if (m.type !== 'user' || m.isMeta || m.isCompactSummary || m.toolUseResult !== undefined) return false
+  const c = m.message?.content
+  if (typeof c === 'string') return c.trim() !== ''
+  return Array.isArray(c) && c.some(b => b.type === 'text') && !c.some(b => b.type === 'tool_result')
+}
+
+function promptText(m) {
+  const c = m.message?.content
+  const text = typeof c === 'string' ? c : blocks(m).find(b => b.type === 'text')?.text
+  // Notifications and slash commands arrive wrapped in tags; they are not something the person typed.
+  if (!text || text.trimStart().startsWith('<')) return undefined
+  return clip(text.replace(/\s+/g, ' '), 200)
+}
+
+/** Only the short string and number fields, so the output stays small. */
+function slimInput(input) {
+  if (!input || typeof input !== 'object') return {}
+  const out = {}
+  for (const [k, v] of Object.entries(input).slice(0, 24)) {
+    if (Object.keys(out).length >= INPUT_KEYS) break
+    if (typeof v === 'string') out[k] = clip(v, 400)
+    else if (typeof v === 'number' || typeof v === 'boolean') out[k] = v
+    else if (k === 'questions' && Array.isArray(v))
+      out.questions = v.slice(0, 4).map(q => ({
+        question: clip(q?.question, 300),
+        header: clip(q?.header, 40),
+        options: Array.isArray(q?.options) ? q.options.slice(0, 6).map(o => clip(o?.label, 60)) : [],
+      }))
+  }
+  return out
+}
+
+/** One task-list call applied: a full `items` list, or `advance`, `done` and `start` updates. */
+function applyPlan(items, input) {
+  if (Array.isArray(input.items))
+    return input.items.map(i => ({ content: clip(String(i.content ?? ''), 140), status: i.status ?? 'pending' }))
+  if (!items) return null
+  const next = items.map(i => ({ ...i }))
+  if (input.advance) {
+    const cur = next.findIndex(i => i.status === 'in_progress')
+    if (cur >= 0) next[cur].status = 'completed'
+    const after = next.findIndex((i, n) => n > cur && i.status === 'pending')
+    if (after >= 0) next[after].status = 'in_progress'
+  }
+  for (const n of Array.isArray(input.done) ? input.done : []) if (next[n - 1]) next[n - 1].status = 'completed'
+  if (typeof input.start === 'number' && next[input.start - 1]) {
+    for (const i of next) if (i.status === 'in_progress') i.status = 'completed'
+    next[input.start - 1].status = 'in_progress'
+  }
+  return next
+}
+
+const allDone = items => items?.map(i => ({ ...i, status: 'completed' })) ?? null
+
+export const newState = path => ({ v: STATE_V, path, offset: 0, plan: null, open: null, history: [] })
+
+function newTurn(m) {
+  const prompt = m ? promptText(m) : undefined
+  return { promptAt: at(m), prompt, quiet: !!m && prompt === undefined, active: false, plan: null, planTouched: false, wrap: null, lastText: null, pending: {}, lastAt: at(m) }
+}
+
+/** A task worth remembering once its turn is over: it kept a task list or ended with a next-step box. */
+function closeTurn(state) {
+  const t = state.open
+  state.open = null
+  if (!t || !(t.wrap || t.planTouched)) return
+  state.history.push({ promptAt: t.promptAt, prompt: t.prompt, plan: t.plan, wrap: t.wrap, lastText: t.lastText, endAt: t.wrap?.at ?? t.lastAt })
+  if (state.history.length > HISTORY_MAX * 2) state.history = state.history.slice(-HISTORY_MAX)
+}
+
+export function applyLine(state, m) {
+  if (isPrompt(m)) {
+    // Only what the person typed starts a task: a background task's notification or a
+    // peer's message arrives wrapped in tags and continues the task it belongs to.
+    if (promptText(m) !== undefined || !state.open) {
+      closeTurn(state)
+      state.open = newTurn(m)
+    } else state.open.lastAt = at(m) ?? state.open.lastAt
+    return
+  }
+  if (!state.open) state.open = newTurn(null) // the transcript was read from the middle of a turn
+  const t = state.open
+  const when = at(m)
+  if (when) t.lastAt = when
+  for (const b of blocks(m)) {
+    if (m.type === 'assistant' && b.type === 'text' && b.text?.trim()) {
+      t.lastText = { text: clip(b.text), at: when }
+      t.active = true
+    }
+    if (m.type === 'assistant' && b.type === 'tool_use') {
+      t.active = true
+      const name = b.name ?? ''
+      if (PLAN_TOOL.test(name)) {
+        state.plan = applyPlan(state.plan, b.input ?? {})
+        t.planTouched = true
+        t.plan = state.plan
+      } else if (WRAP_TOOL.test(name)) {
+        const w = b.input ?? {}
+        t.wrap = {
+          recap: clip(w.recap),
+          ask: clip(w.ask, 200),
+          blocked: w.blocked === true,
+          actions: Array.isArray(w.actions) ? w.actions.slice(0, 3).map(a => clip(a?.label ?? a?.action, 40)).filter(Boolean) : [],
+          at: when,
+        }
+        state.plan = allDone(state.plan)
+        if (t.plan) t.plan = allDone(t.plan)
+      } else {
+        t.pending[b.id] = { id: b.id, name, input: slimInput(b.input), at: when, agent: !!m.isSidechain }
+        const ids = Object.keys(t.pending)
+        if (ids.length > PENDING_MAX) delete t.pending[ids[0]]
+      }
+    }
+    if (b.type === 'tool_result') delete t.pending[b.tool_use_id]
+  }
+}
+
+/** Applies every whole line of `text`. */
+export function applyText(state, text) {
+  for (const line of text.split('\n')) {
+    if (!line) continue
+    let m
+    try {
+      m = JSON.parse(line)
+    } catch {
+      continue
+    }
+    applyLine(state, m)
+  }
+  return state
+}
+
+function readRange(path, start, end) {
+  const fd = openSync(path, 'r')
+  try {
+    const buf = Buffer.alloc(end - start)
+    readSync(fd, buf, 0, buf.length, start)
+    return buf
+  } finally {
+    closeSync(fd)
+  }
+}
+
+/** Where to start the first read: about a day back, at a line start, at most BACKFILL_MAX back. */
+function backfillStart(path, size, now) {
+  let start = Math.max(0, size - CHUNK)
+  while (start > 0 && size - start < BACKFILL_MAX) {
+    const head = readRange(path, start, Math.min(size, start + 65536)).toString('utf8')
+    const line = head.slice(head.indexOf('\n') + 1).split('\n').find(l => l.includes('"timestamp"'))
+    const ts = line ? Date.parse(/"timestamp":"([^"]+)"/.exec(line)?.[1] ?? '') : NaN
+    if (Number.isFinite(ts) && now - ts > HISTORY_MS) break
+    start = Math.max(0, start - CHUNK)
+  }
+  if (start === 0) return 0
+  const head = readRange(path, start, Math.min(size, start + 65536))
+  const nl = head.indexOf(0x0a)
+  return nl < 0 ? size : start + nl + 1
+}
+
+/** Reads what was appended to the transcript since `state.offset`; a shorter file starts over. */
+export function advance(state, path, now) {
+  let s = state && state.v === STATE_V && state.path === path ? state : newState(path)
+  const size = statSync(path).size
+  if (size < s.offset) s = newState(path)
+  if (s.offset === 0 && size > 0) s.offset = backfillStart(path, size, now)
+  if (size > s.offset) {
+    const buf = readRange(path, s.offset, size)
+    const last = buf.lastIndexOf(0x0a)
+    if (last >= 0) {
+      applyText(s, buf.subarray(0, last + 1).toString('utf8'))
+      s.offset += last + 1
+    }
+  }
+  s.history = s.history.filter(h => now - (h.endAt ?? h.promptAt ?? 0) < HISTORY_MS).slice(-HISTORY_MAX)
+  return s
+}
+
+/** The current turn and the tasks finished before it, as the pane reads them. */
+export function view(state) {
+  let t = state.open
+  let history = state.history
+  // A turn a notification started and that left nothing behind: show the task before it.
+  if (t?.quiet && !t.active && history.length) {
+    const last = history.at(-1)
+    history = history.slice(0, -1)
+    t = { ...last, pending: {}, lastAt: last.endAt }
+  }
+  return {
+    promptAt: t?.promptAt,
+    prompt: t?.prompt,
+    plan: t?.planTouched || t?.plan ? t.plan : null,
+    wrap: t?.wrap ?? null,
+    lastText: t?.lastText ?? undefined,
+    unanswered: Object.values(t?.pending ?? {}).slice(-3),
+    lastAt: t?.lastAt,
+    history: history.map(h => ({ promptAt: h.promptAt, prompt: h.prompt, plan: h.plan, wrap: h.wrap, lastText: h.lastText, endAt: h.endAt })),
+  }
+}
+
+/** Kept for tests and simple callers: the view of a whole transcript text. */
+export const readTurn = text => view(applyText(newState(''), text))
+
+// ---------- the scan ----------
+
+/** Per-session state kept on disk between one-shot scans. */
+export function diskStore(config) {
+  const dir = join(config, 'tasklist', 'cache')
+  return {
+    get: id => readJson(join(dir, `${id}.json`)),
+    set: (id, state) => {
+      mkdirSync(dir, { recursive: true })
+      const tmp = join(dir, `.${id}.${process.pid}.tmp`)
+      writeFileSync(tmp, JSON.stringify(state))
+      renameSync(tmp, join(dir, `${id}.json`))
+    },
+    /** Drops the places kept for sessions gone for two days. */
+    prune: (keep, now) => {
+      try {
+        for (const f of readdirSync(dir)) {
+          if (!f.endsWith('.json') || keep.has(f.slice(0, -5))) continue
+          const p = join(dir, f)
+          if (now - statSync(p).mtimeMs > CACHE_STALE_MS) unlinkSync(p)
+        }
+      } catch {}
+    },
+  }
+}
+
+export function memoryStore() {
+  const map = new Map()
+  return { get: id => map.get(id), set: (id, s) => map.set(id, s), prune: keep => [...map.keys()].forEach(k => keep.has(k) || map.delete(k)) }
+}
+
+export function scan({ config = defaultConfig(), pidCheck = true, store = memoryStore(), now = Date.now() } = {}) {
+  const dir = join(config, 'sessions')
+  const sessions = []
+  const errors = []
+  const seen = new Set()
+  let files = []
+  try {
+    files = readdirSync(dir).filter(f => f.endsWith('.json'))
+  } catch {}
+  for (const f of files) {
+    const status = readJson(join(dir, f))
+    if (!status?.sessionId || status.spare === true) continue
+    if (pidCheck && typeof status.pid === 'number' && !isAlive(status.pid)) continue
+    try {
+      const path = transcriptPath(config, status)
+      if (!path) continue // a session nothing was typed in yet
+      seen.add(status.sessionId)
+      const before = store.get(status.sessionId)
+      const state = advance(before, path, now)
+      if (state !== before || state.offset !== before?.offset) store.set(status.sessionId, state)
+      const live = readJson(join(config, 'tasklist', 'live', `${status.sessionId}.json`))
+      sessions.push({
+        sessionId: status.sessionId,
+        transcript: path,
+        hostSessionId: typeof status.hostSessionId === 'string' ? status.hostSessionId : undefined,
+        pid: status.pid,
+        name: clip(status.name, 120),
+        cwd: status.cwd,
+        entrypoint: status.entrypoint,
+        status: status.status ?? 'idle',
+        waitingFor: clip(status.waitingFor, 120),
+        statusAt: status.statusUpdatedAt ?? status.updatedAt,
+        startedAt: status.startedAt,
+        ...view(state),
+        approvals: Array.isArray(live?.approvals) ? live.approvals.slice(0, 4) : [],
+      })
+    } catch (err) {
+      errors.push(`${status.name ?? status.sessionId}: ${err?.message ?? err}`)
+    }
+  }
+  store.prune?.(seen, now)
+  return { now, platform: process.platform, sessions, errors }
+}
+
+export function parseArgs(argv) {
+  const out = { config: defaultConfig(), pidCheck: true }
+  for (let i = 0; i < argv.length; i++) {
+    if (argv[i] === '--config') out.config = argv[++i]
+    else if (argv[i] === '--no-pid-check') out.pidCheck = false
+  }
+  return out
+}

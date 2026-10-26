@@ -24,6 +24,7 @@ const TICK_MS = 2_000 // how often the session files are checked for a change (a
 const BUSY_EVERY_MS = 5_000 // pane open and a session working: steps move without any status change
 const IDLE_EVERY_MS = 60_000 // otherwise a full scan at least this often
 const SCAN_TIMEOUT_MS = 15_000
+const DONE_SHOWN = 10 // Done recently shows this many tasks before "Show more"
 
 const scanState = atom({ plugin: 'tasklist', key: 'scan' } as const, null)
 const scanError = atom({ plugin: 'tasklist', key: 'scanError' } as const, null)
@@ -93,6 +94,78 @@ const reportLive = ($: EngineInterface) =>
 
 // ---------- scanning ----------
 
+async function applyScan($: EngineInterface, result: Scan) {
+  const previous = await read($, scanState)
+  await update($, scanState, () => result)
+  await update($, scanError, () => null)
+  if (previous) await announce($, previous, result)
+}
+
+/**
+ * While the pane is open, bridge/watch.mjs checks the sessions about once a second and
+ * prints a line whenever something changed: the pane follows them without a timer here.
+ */
+let watcher: { stop: () => void } | undefined
+
+function startWatcher($: EngineInterface) {
+  if (watcher) return
+  let stopped = false
+  let current: ReturnType<EngineInterface['process']['spawn']> | undefined
+  let backoff = 1_000
+  const attempt = async () => {
+    if (stopped) return
+    let tail = ''
+    try {
+      const stream = $.process.spawn({ argv: ['node', `${$.plugin.root}/bridge/watch.mjs`] })
+      current = stream
+      let buf = ''
+      for await (const chunk of stream) {
+        if (stopped) break
+        if (chunk.stream === 'stderr') {
+          tail = (tail + chunk.text).slice(-300)
+          continue
+        }
+        buf += chunk.text
+        let nl = buf.indexOf('\n')
+        while (nl >= 0) {
+          const line = buf.slice(0, nl).trim()
+          buf = buf.slice(nl + 1)
+          nl = buf.indexOf('\n')
+          if (!line) continue
+          try {
+            await applyScan($, JSON.parse(line) as Scan)
+            lastScanAt = await $.clock.now()
+            backoff = 1_000
+          } catch {}
+        }
+        if (buf.length > 8_000_000) buf = ''
+      }
+      if (stopped) return
+      await update($, scanError, () => `The live view stopped (${tail.trim().split('\n').pop() || 'process exited'}); restarting.`)
+    } catch (err) {
+      if (stopped) return
+      const msg = err instanceof Error ? err.message : String(err)
+      await update($, scanError, () => (/ENOENT|not found/i.test(msg) ? 'Node.js was not found on PATH; the live view needs it.' : msg))
+    }
+    const wait = backoff
+    backoff = Math.min(backoff * 2, 30_000)
+    $.clock.after(wait, () => void attempt())
+  }
+  watcher = {
+    stop: () => {
+      stopped = true
+      // Ending the stream ends the loop, which stops the child.
+      void Promise.resolve(current?.return(undefined as never)).catch(() => undefined)
+    },
+  }
+  void attempt()
+}
+
+function stopWatcher() {
+  watcher?.stop()
+  watcher = undefined
+}
+
 async function runScan($: EngineInterface) {
   if (scanning) return scanning
   scanning = (async () => {
@@ -101,11 +174,7 @@ async function runScan($: EngineInterface) {
       const run = await $.process.run(['node', `${$.plugin.root}/bridge/scan.mjs`], { timeoutMs: SCAN_TIMEOUT_MS })
       const line = run.stdout.trim().split('\n').at(-1) ?? ''
       if (run.exitCode !== 0 || !line) throw new Error(run.stderr.trim().split('\n').at(-1) || `exit code ${run.exitCode}`)
-      const result = JSON.parse(line) as Scan
-      const previous = await read($, scanState)
-      await update($, scanState, () => result)
-      if (previous) await announce($, previous, result)
-      await update($, scanError, () => null)
+      await applyScan($, JSON.parse(line) as Scan)
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err)
       await update($, scanError, () => (/ENOENT|not found/i.test(msg) ? 'Node.js was not found on PATH; the scan needs it.' : msg))
@@ -157,7 +226,7 @@ async function transcriptSignature($: EngineInterface): Promise<string> {
 }
 
 async function tick($: EngineInterface) {
-  if (scanning) return
+  if (scanning || watcher) return // the watcher keeps an open pane current on its own
   const sig = `${await signature($)}#${await transcriptSignature($)}`
   const changed = sig !== lastSignature
   lastSignature = sig
@@ -197,7 +266,7 @@ async function openPane($: EngineInterface) {
   const placed = await $.ui.open({ id: PANE, title: 'Tasks', columns: 64, rows: 40 })
   isOpen = placed.isPlaced
   await $.store.set('open', true)
-  if (isOpen) void runScan($)
+  if (isOpen) startWatcher($)
 }
 
 async function autoOpen($: EngineInterface) {
@@ -232,6 +301,7 @@ export const register: Register = on => {
 
   on('session.end', async ($, e, next) => {
     timer?.cancel()
+    stopWatcher()
     if (pending.size) {
       pending.clear()
       await writeLive($).catch(() => undefined)
@@ -298,6 +368,7 @@ export const register: Register = on => {
   on('ui.close', ($, e, next) => {
     if (e.id === PANE) {
       isOpen = false
+      stopWatcher()
       if (e.origin.kind === 'person') void $.store.set('open', false).catch(() => undefined)
     }
     return next(e)
@@ -332,9 +403,9 @@ export const register: Register = on => {
     const table = $.ui.resolve(e)
     const { Box, Text, Button } = table
     const Svg = e.surface !== 'terminal' && 'Svg' in table ? table.Svg : undefined
-    if (!isOpen) {
+    if (!isOpen || !watcher) {
       isOpen = true
-      $.clock.after(1, () => void runScan($))
+      startWatcher($)
     }
 
     const scan = await read($, scanState)
@@ -460,13 +531,23 @@ export const register: Register = on => {
     }
 
     const doneRow = (i: Item) => (
-      <Box key={`done-${i.sessionId}`} flexDirection="column" paddingY={1}>
-        <Box flexDirection="row" justifyContent="space-between">
-          <Button key={`done-open-${i.sessionId}`} plain label={`✓ ${i.isSelf ? `${i.title} (this session)` : i.title}`} onPress={open(i)} />
+      <Box key={`done-${i.id}`} flexDirection="column" paddingY={1}>
+        <Box flexDirection="row" justifyContent="space-between" columnGap={1}>
+          <Button
+            key={`done-open-${i.id}`}
+            plain
+            label={`✓ ${i.prompt ?? (i.isSelf ? `${i.title} (this session)` : i.title)}`}
+            onPress={open(i)}
+          />
           <Text dimColor size="caption">
             {i.at ? since(i.at, now) : ''}
           </Text>
         </Box>
+        {i.prompt ? (
+          <Text dimColor size="caption">
+            {i.isSelf ? `${i.name} (this session)` : i.name}
+          </Text>
+        ) : null}
         {i.body ? (
           <Text dimColor size="footnote" wrap="truncate-end">
             {i.body}
@@ -522,7 +603,19 @@ export const register: Register = on => {
           view.done.length,
           view.done.length ? <Button key="clear-done" label="Clear list" onPress={clearDone} /> : null,
         )}
-        {p.folded.done ? null : view.done.length ? view.done.map(doneRow) : <Text dimColor>Nothing finished since the list was cleared.</Text>}
+        {p.folded.done ? null : view.done.length ? (
+          (p.folded['done-all'] ? view.done : view.done.slice(0, DONE_SHOWN)).map(doneRow)
+        ) : (
+          <Text dimColor>Nothing finished since the list was cleared.</Text>
+        )}
+        {!p.folded.done && view.done.length > DONE_SHOWN ? (
+          <Button
+            key="done-more"
+            plain
+            label={p.folded['done-all'] ? 'Show fewer' : `Show ${view.done.length - DONE_SHOWN} more`}
+            onPress={fold('done-all')}
+          />
+        ) : null}
       </Box>
     )
 
