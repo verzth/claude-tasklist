@@ -49,7 +49,7 @@ let ownId = ''
 const pending = new Map<string, LiveApproval>()
 let progressAt = 0
 let settingsAt = 0 // updatedAt of the shared settings this session last applied or wrote
-let demoDir: string | undefined // `/tasks demo`: made-up sessions instead of the real ones
+let demoDir: string | undefined // `/tasklist demo`: made-up sessions instead of the real ones
 const OWN_PROGRESS = /(^|__)(update_plan|wrap_up)$/
 const MAX_TOASTS = 3
 
@@ -245,7 +245,7 @@ async function toggleDemo($: EngineInterface): Promise<string> {
   }
   await update($, scanState, () => null) // no toasts for the switch itself
   rescanForRange($)
-  return demoDir ? 'The Tasks pane shows made-up demo sessions. /tasks demo again shows yours.' : 'The Tasks pane shows your sessions again.'
+  return demoDir ? 'The Tasks pane shows made-up demo sessions. /tasklist demo again shows yours.' : 'The Tasks pane shows your sessions again.'
 }
 
 /** Toasts for what changed in other sessions since the last scan. */
@@ -347,7 +347,7 @@ async function setPrefs($: EngineInterface, fn: (p: Prefs) => Prefs) {
 
 async function openSession($: EngineInterface, item: Item) {
   if (demoDir) {
-    $.ui.toast(`"${item.name}" is a demo session. /tasks demo shows your own sessions again.`)
+    $.ui.toast(`"${item.name}" is a demo session. /tasklist demo shows your own sessions again.`)
     return
   }
   const url = continueUrl(item)
@@ -385,7 +385,7 @@ export const register: Register = on => {
     ownId = await $.session.id()
     await update($, selfId, () => ownId)
     pending.clear()
-    await $.command.register({ name: 'tasks', description: 'Open the Tasks pane: what every session needs from you (args: refresh, demo)', immediate: true })
+    await $.command.register({ name: 'tasklist', description: 'Open the Tasks pane: what every session needs from you (args: refresh, demo)', immediate: true })
     const saved = (await $.store.get('prefs')) as Partial<Prefs> | undefined
     if (saved) await update($, prefs, () => ({ ...DEFAULT_PREFS, ...saved, showIgnored: false }))
     const disk = await readSettingsFile($)
@@ -465,7 +465,7 @@ export const register: Register = on => {
     return done
   })
 
-  on('command.run', { command: 'tasks' }, async ($, e) => {
+  on('command.run', { command: 'tasklist' }, async ($, e) => {
     if (e.args.trim() === 'demo') {
       const text = await toggleDemo($)
       await openPane($)

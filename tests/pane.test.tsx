@@ -131,7 +131,7 @@ function engine(on: On) {
     return { value: undefined }
   })
   on('session.id', () => ({ value: 'self' }))
-  on('command.register', () => ({ value: { command: 'tasks' } }))
+  on('command.register', () => ({ value: { command: 'tasklist' } }))
   on('ui.open', () => ({ value: { isPlaced: true } }))
   on('ui.toast', (_, e) => {
     calls.toasts.push(String(e.text))
@@ -610,10 +610,10 @@ test('a plain reply that asks something is a decision; one that does not is done
   await ui.unmount()
 })
 
-// What the person typing `/tasks demo` at the prompt sends.
-const demoCommand = { command: 'tasks', args: 'demo', origin: { kind: 'composer' }, presentation: { isFullscreen: false, columns: 80 } } as unknown as CommandRunInput
+// What the person typing `/tasklist demo` at the prompt sends.
+const demoCommand = { command: 'tasklist', args: 'demo', origin: { kind: 'composer' }, presentation: { isFullscreen: false, columns: 80 } } as unknown as CommandRunInput
 
-test('/tasks demo reads made-up sessions, and leaves the real settings alone', async ($, on) => {
+test('/tasklist demo reads made-up sessions, and leaves the real settings alone', async ($, on) => {
   const calls = engine(on)
   await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
   await settle()
