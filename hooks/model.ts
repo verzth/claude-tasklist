@@ -1,11 +1,11 @@
 // Turns the scan into the items the pane draws. Pure functions, no engine calls.
 
-import type { Item, Kind, LiveApproval, PlanItem, Prefs, ScannedSession, ToolUse } from '../types'
+import type { Item, Kind, LiveApproval, Notify, PlanItem, Prefs, ScannedSession, ToolUse } from '../types'
 
 export const DONE_FOR_MS = 24 * 60 * 60 * 1000 // Done recently keeps a finish for a day
 const ATTENTION: Kind[] = ['approval', 'decision', 'blocked']
 
-export const DEFAULT_PREFS: Prefs = { ignored: {}, clearedAt: 0, showIgnored: false, expanded: {}, folded: {} }
+export const DEFAULT_PREFS: Prefs = { ignored: {}, clearedAt: 0, showIgnored: false, expanded: {}, folded: {}, notify: 'all' }
 
 const firstLine = (s: unknown, n = 160) => {
   if (typeof s !== 'string') return undefined
@@ -70,6 +70,24 @@ function openApprovals(s: ScannedSession): LiveApproval[] {
   return s.approvals.filter(a => a.at >= (s.promptAt ?? 0)).sort((a, b) => b.at - a.at)
 }
 
+const isOwnBookkeeping = (t: ToolUse) => /(^|__)(update_plan|wrap_up)$/.test(t.name)
+
+/** The tool call a working session has in flight, in a few words: "Bash · pnpm test". */
+export function describeActivity(unanswered: ToolUse[] | undefined): string | undefined {
+  const t = [...(unanswered ?? [])].reverse().find(u => !isQuestion(u) && !isPlanApproval(u) && !isOwnBookkeeping(u))
+  if (!t) return undefined
+  const i = t.input
+  const what =
+    firstLine(i.description, 80) ??
+    firstLine(i.command, 80) ??
+    (typeof i.file_path === 'string' ? shortPath(i.file_path) : undefined) ??
+    firstLine(i.url, 80) ??
+    firstLine(i.pattern, 60) ??
+    firstLine(i.prompt, 60)
+  const name = t.name === 'Agent' || t.name === 'Task' ? 'Subagent' : toolLabel(t.name)
+  return what ? `${name} · ${what}` : name
+}
+
 /** What one session needs, or what it is doing. */
 export function classify(s: ScannedSession, selfId: string): Item {
   const base = {
@@ -109,6 +127,7 @@ export function classify(s: ScannedSession, selfId: string): Item {
       title: base.name,
       body: s.plan?.length ? undefined : s.prompt,
       steps: s.plan ?? undefined,
+      activity: describeActivity(unanswered),
       at: s.promptAt ?? s.statusAt,
       fingerprint: `r:${s.promptAt}`,
     }
@@ -202,3 +221,45 @@ export function continueUrl(item: Pick<Item, 'hostSessionId'>): string | undefin
     ? `claude://code/continue?session=${item.hostSessionId}&source=tasklist`
     : undefined
 }
+
+/** The band's line while nothing needs you: what the newest working session is on. */
+export function runningText(items: Item[]): string | undefined {
+  const others = items.filter(i => i.kind === 'running' && !i.isSelf)
+  const first = others[0]
+  if (!first) return undefined
+  const sum = stepSummary(first.steps)
+  const what = sum?.current ? `step ${sum.index + 1}/${sum.total}: ${sum.current.content}` : first.activity ?? 'working'
+  return `${others.length} running · ${first.name}: ${what}`
+}
+
+/**
+ * What changed in other sessions between two scans, as toast lines: a new ask,
+ * a finish, and (with notify "all") a step reached. The person's own session is left out.
+ */
+export function changes(prev: Item[], next: Item[], prefs: Pick<Prefs, 'ignored' | 'notify'>): string[] {
+  if (prefs.notify === 'off') return []
+  const before = new Map(prev.map(i => [i.sessionId, i]))
+  const urgent: string[] = [] // what needs you comes first
+  const out: string[] = []
+  for (const i of next) {
+    if (i.isSelf) continue
+    const was = before.get(i.sessionId)
+    if (ATTENTION.includes(i.kind)) {
+      if (was?.fingerprint === i.fingerprint || prefs.ignored[i.sessionId] === i.fingerprint) continue
+      const what = i.kind === 'approval' ? 'waits for your approval' : i.kind === 'blocked' ? 'is blocked' : 'asks you'
+      urgent.push(`${i.name} ${what}: ${i.title}`)
+    } else if (i.kind === 'done') {
+      if (was && was.kind !== 'done') out.push(`✓ ${i.name} finished${i.body ? `: ${firstLine(i.body, 120)}` : ''}`)
+    } else if (i.kind === 'running' && prefs.notify === 'all') {
+      const now = stepSummary(i.steps)
+      const then = was?.kind === 'running' ? stepSummary(was.steps) : undefined
+      if (!was || was.kind === 'done') out.push(`▶ ${i.name} started${now?.current ? `: ${now.current.content}` : ''}`)
+      else if (now?.current && (now.index !== then?.index || now.current.content !== then?.current?.content))
+        out.push(`${i.name} · step ${now.index + 1}/${now.total}: ${now.current.content}`)
+    }
+  }
+  return [...urgent, ...out]
+}
+
+export const NOTIFY_NEXT: Record<Notify, Notify> = { all: 'important', important: 'off', off: 'all' }
+export const NOTIFY_LABEL: Record<Notify, string> = { all: 'Notify: every step', important: 'Notify: needs you & finished', off: 'Notify: off' }

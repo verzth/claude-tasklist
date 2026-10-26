@@ -46,6 +46,8 @@ export type ScannedSession = {
   unanswered?: ToolUse[]
   lastAt?: number
   approvals: LiveApproval[]
+  /** Where the transcript is, so the pane can watch it while the session works. */
+  transcript?: string
 }
 
 export type Scan = { now: number; platform: string; sessions: ScannedSession[]; errors: string[] }
@@ -65,6 +67,8 @@ export type Item = {
   /** When the item began: the ask, the prompt, the finish. */
   at?: number
   steps?: PlanItem[]
+  /** What a working session is doing right now: the tool call in flight. */
+  activity?: string
   /** Changes when the session asks something new; an ignore holds only while it matches. */
   fingerprint: string
   isSelf: boolean
@@ -82,7 +86,11 @@ export type Prefs = {
   expanded: Record<string, boolean>
   /** section id -> folded */
   folded: Record<string, boolean>
+  /** Toasts about other sessions: every step, only what needs you and finishes, or none. */
+  notify: Notify
 }
+
+export type Notify = 'all' | 'important' | 'off'
 
 declare module 'claude-code' {
   interface PluginState {
