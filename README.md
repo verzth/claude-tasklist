@@ -34,7 +34,7 @@ Requires Node.js 18 or newer on `PATH`: the session reader runs as a small Node 
 | Control | What it does |
 | --- | --- |
 | **Tasks N** (above the prompt) | Opens the pane. N counts what other sessions need from you. |
-| `/tasks` | Opens the pane. `/tasks refresh` reads the sessions again now. |
+| `/tasks` | Opens the pane. `/tasks refresh` reads the sessions again now. `/tasks demo` fills the pane with made-up sessions to try it out; run it again to see your own. |
 | **Needs you / Running / Done / All** | The first tab shows the three sections together; the others show one list each. |
 | **Open session →** | Opens that session in the desktop app (`claude://code/continue?session=…`). Sessions started in a terminal have no such link. |
 | **Ignore** | Hides a Needs-you card until that session asks something new: a new question, approval or blocker brings it back. **N ignored · Show** lists the hidden ones, with **Unignore**. |
