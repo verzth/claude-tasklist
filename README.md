@@ -9,7 +9,17 @@ A pane beside the chat that lists every Claude Code session on this machine, sor
 
 **Open session →** jumps to that session in the Claude desktop app.
 
+<p align="center">
+  <img src="docs/screenshots/pane.png" alt="Tasks pane with demo sessions: a blocked session, a decision and an approval under Needs you, two running sessions with their steps and the tool in flight" width="480">
+</p>
+
+<p align="center"><sub>The made-up sessions of <code>/tasklist demo</code>.</sub></p>
+
 A **Tasks** button above the prompt, in every session, opens the pane. When other sessions need you it reads **Tasks N**, and a line under the buttons names the most urgent one (`Tasks · Build waits for your approval · 1 more`). When nothing needs you, the line says what is running (`Tasks · 2 running · Build: step 2/4: Run the tests`). So you can stay in one chat and still follow the others.
+
+<p align="center">
+  <img src="docs/screenshots/band.png" alt="The band above the prompt: Tasks 3 beside the other plugins' buttons, and the line 'Tasks · Checkout redesign waits for your approval · 2 more'" width="560">
+</p>
 
 **Toasts** tell you as it happens when another session reaches a step, asks for your approval or a decision, gets blocked, or finishes. **Notify** in the pane's header picks which of these you get.
 
