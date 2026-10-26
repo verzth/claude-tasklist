@@ -61,7 +61,7 @@ export type PastTask = {
   endAt?: number
 }
 
-export type Scan = { now: number; platform: string; sessions: ScannedSession[]; errors: string[] }
+export type Scan = { now: number; platform: string; historyMs?: number; sessions: ScannedSession[]; errors: string[] }
 
 export type Kind = 'approval' | 'decision' | 'blocked' | 'running' | 'done' | 'idle'
 
@@ -103,6 +103,8 @@ export type Prefs = {
   folded: Record<string, boolean>
   /** Toasts about other sessions: every step, only what needs you and finishes, or none. */
   notify: Notify
+  /** How far back Done recently reaches, in hours. */
+  historyHours: number
 }
 
 export type Notify = 'all' | 'important' | 'off'

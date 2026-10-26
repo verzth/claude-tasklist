@@ -11,6 +11,8 @@ import {
   clock,
   continueUrl,
   DEFAULT_PREFS,
+  historyLabel,
+  nextHistory,
   NOTIFY_LABEL,
   NOTIFY_NEXT,
   runningText,
@@ -116,7 +118,7 @@ function startWatcher($: EngineInterface) {
     if (stopped) return
     let tail = ''
     try {
-      const stream = $.process.spawn({ argv: ['node', `${$.plugin.root}/bridge/watch.mjs`] })
+      const stream = $.process.spawn({ argv: ['node', `${$.plugin.root}/bridge/watch.mjs`, ...(await rangeArgs($))] })
       current = stream
       let buf = ''
       for await (const chunk of stream) {
@@ -161,6 +163,21 @@ function startWatcher($: EngineInterface) {
   void attempt()
 }
 
+/** How far back the scanner reads finished tasks: the person's pick in Done recently. */
+async function rangeArgs($: EngineInterface): Promise<string[]> {
+  const h = (await read($, prefs)).historyHours || 24
+  return ['--history-hours', String(h)]
+}
+
+async function setRange($: EngineInterface, hours: number) {
+  await setPrefs($, x => ({ ...x, historyHours: hours }))
+  // The watcher was started with the old range: start it again, or scan once.
+  if (watcher) {
+    stopWatcher()
+    startWatcher($)
+  } else void runScan($)
+}
+
 function stopWatcher() {
   watcher?.stop()
   watcher = undefined
@@ -171,7 +188,7 @@ async function runScan($: EngineInterface) {
   scanning = (async () => {
     await update($, refreshing, () => true)
     try {
-      const run = await $.process.run(['node', `${$.plugin.root}/bridge/scan.mjs`], { timeoutMs: SCAN_TIMEOUT_MS })
+      const run = await $.process.run(['node', `${$.plugin.root}/bridge/scan.mjs`, ...(await rangeArgs($))], { timeoutMs: SCAN_TIMEOUT_MS })
       const line = run.stdout.trim().split('\n').at(-1) ?? ''
       if (run.exitCode !== 0 || !line) throw new Error(run.stderr.trim().split('\n').at(-1) || `exit code ${run.exitCode}`)
       await applyScan($, JSON.parse(line) as Scan)
@@ -601,12 +618,20 @@ export const register: Register = on => {
           'done',
           'Done recently',
           view.done.length,
-          view.done.length ? <Button key="clear-done" label="Clear list" onPress={clearDone} /> : null,
+          <Box flexDirection="row" columnGap={1} alignItems="center">
+            <Button
+              key="done-range"
+              plain
+              label={`Last ${historyLabel(p.historyHours || 24)}`}
+              onPress={() => void setRange($, nextHistory(p.historyHours || 24))}
+            />
+            {view.done.length ? <Button key="clear-done" label="Clear list" onPress={clearDone} /> : null}
+          </Box>,
         )}
         {p.folded.done ? null : view.done.length ? (
           (p.folded['done-all'] ? view.done : view.done.slice(0, DONE_SHOWN)).map(doneRow)
         ) : (
-          <Text dimColor>Nothing finished since the list was cleared.</Text>
+          <Text dimColor>{`Nothing finished in the last ${historyLabel(p.historyHours || 24)}${p.clearedAt ? ' since the list was cleared' : ''}.`}</Text>
         )}
         {!p.folded.done && view.done.length > DONE_SHOWN ? (
           <Button

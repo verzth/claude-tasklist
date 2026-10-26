@@ -26,9 +26,12 @@ import {
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 
-export const HISTORY_MS = 24 * 60 * 60 * 1000 // finished tasks are kept for a day
-const HISTORY_MAX = 20 // per session
-const BACKFILL_MAX = 48 << 20 // the first read of a transcript goes back at most this far
+const DAY = 24 * 60 * 60 * 1000
+export const HISTORY_MS = DAY // how far back finished tasks are kept, unless the caller says otherwise
+const HISTORY_CAP = 200 // tasks a state holds at most before trimming
+// Tasks kept per session, and how far back the first read of a transcript may go, grow with the range.
+const historyMax = ms => Math.min(100, 20 * Math.max(1, Math.ceil(ms / DAY)))
+const backfillMax = ms => (ms > DAY ? 160 << 20 : 48 << 20)
 const CHUNK = 2 << 20
 const TEXT_MAX = 600
 const INPUT_KEYS = 8
@@ -140,7 +143,7 @@ function applyPlan(items, input) {
 
 const allDone = items => items?.map(i => ({ ...i, status: 'completed' })) ?? null
 
-export const newState = path => ({ v: STATE_V, path, offset: 0, plan: null, open: null, history: [] })
+export const newState = (path, historyMs = HISTORY_MS) => ({ v: STATE_V, path, historyMs, offset: 0, plan: null, open: null, history: [] })
 
 function newTurn(m) {
   const prompt = m ? promptText(m) : undefined
@@ -153,7 +156,7 @@ function closeTurn(state) {
   state.open = null
   if (!t || !(t.wrap || t.planTouched)) return
   state.history.push({ promptAt: t.promptAt, prompt: t.prompt, plan: t.plan, wrap: t.wrap, lastText: t.lastText, endAt: t.wrap?.at ?? t.lastAt })
-  if (state.history.length > HISTORY_MAX * 2) state.history = state.history.slice(-HISTORY_MAX)
+  if (state.history.length > HISTORY_CAP) state.history = state.history.slice(-HISTORY_CAP / 2)
 }
 
 export function applyLine(state, m) {
@@ -229,14 +232,14 @@ function readRange(path, start, end) {
   }
 }
 
-/** Where to start the first read: about a day back, at a line start, at most BACKFILL_MAX back. */
-function backfillStart(path, size, now) {
+/** Where to start the first read: `historyMs` back, at a line start, and not too far into a huge file. */
+function backfillStart(path, size, now, historyMs) {
   let start = Math.max(0, size - CHUNK)
-  while (start > 0 && size - start < BACKFILL_MAX) {
+  while (start > 0 && size - start < backfillMax(historyMs)) {
     const head = readRange(path, start, Math.min(size, start + 65536)).toString('utf8')
     const line = head.slice(head.indexOf('\n') + 1).split('\n').find(l => l.includes('"timestamp"'))
     const ts = line ? Date.parse(/"timestamp":"([^"]+)"/.exec(line)?.[1] ?? '') : NaN
-    if (Number.isFinite(ts) && now - ts > HISTORY_MS) break
+    if (Number.isFinite(ts) && now - ts > historyMs) break
     start = Math.max(0, start - CHUNK)
   }
   if (start === 0) return 0
@@ -246,11 +249,13 @@ function backfillStart(path, size, now) {
 }
 
 /** Reads what was appended to the transcript since `state.offset`; a shorter file starts over. */
-export function advance(state, path, now) {
-  let s = state && state.v === STATE_V && state.path === path ? state : newState(path)
+export function advance(state, path, now, historyMs = HISTORY_MS) {
+  // A state read for a shorter range has not seen far enough back: read again.
+  const fits = state && state.v === STATE_V && state.path === path && (state.historyMs ?? HISTORY_MS) >= historyMs
+  let s = fits ? state : newState(path, historyMs)
   const size = statSync(path).size
-  if (size < s.offset) s = newState(path)
-  if (s.offset === 0 && size > 0) s.offset = backfillStart(path, size, now)
+  if (size < s.offset) s = newState(path, historyMs)
+  if (s.offset === 0 && size > 0) s.offset = backfillStart(path, size, now, historyMs)
   if (size > s.offset) {
     const buf = readRange(path, s.offset, size)
     const last = buf.lastIndexOf(0x0a)
@@ -259,14 +264,16 @@ export function advance(state, path, now) {
       s.offset += last + 1
     }
   }
-  s.history = s.history.filter(h => now - (h.endAt ?? h.promptAt ?? 0) < HISTORY_MS).slice(-HISTORY_MAX)
+  // Trimmed to the range the state was read for: a shorter range is filtered again in view().
+  const keep = s.historyMs ?? HISTORY_MS
+  s.history = s.history.filter(h => now - (h.endAt ?? h.promptAt ?? 0) < keep).slice(-historyMax(keep))
   return s
 }
 
 /** The current turn and the tasks finished before it, as the pane reads them. */
-export function view(state) {
+export function view(state, now = Date.now(), historyMs = state.historyMs ?? HISTORY_MS) {
   let t = state.open
-  let history = state.history
+  let history = state.history.filter(h => now - (h.endAt ?? h.promptAt ?? 0) < historyMs).slice(-historyMax(historyMs))
   // A turn a notification started and that left nothing behind: show the task before it.
   if (t?.quiet && !t.active && history.length) {
     const last = history.at(-1)
@@ -286,7 +293,7 @@ export function view(state) {
 }
 
 /** Kept for tests and simple callers: the view of a whole transcript text. */
-export const readTurn = text => view(applyText(newState(''), text))
+export const readTurn = text => view(applyText(newState(''), text), Date.now(), Number.POSITIVE_INFINITY)
 
 // ---------- the scan ----------
 
@@ -319,7 +326,7 @@ export function memoryStore() {
   return { get: id => map.get(id), set: (id, s) => map.set(id, s), prune: keep => [...map.keys()].forEach(k => keep.has(k) || map.delete(k)) }
 }
 
-export function scan({ config = defaultConfig(), pidCheck = true, store = memoryStore(), now = Date.now() } = {}) {
+export function scan({ config = defaultConfig(), pidCheck = true, store = memoryStore(), now = Date.now(), historyMs = HISTORY_MS } = {}) {
   const dir = join(config, 'sessions')
   const sessions = []
   const errors = []
@@ -337,7 +344,7 @@ export function scan({ config = defaultConfig(), pidCheck = true, store = memory
       if (!path) continue // a session nothing was typed in yet
       seen.add(status.sessionId)
       const before = store.get(status.sessionId)
-      const state = advance(before, path, now)
+      const state = advance(before, path, now, historyMs)
       if (state !== before || state.offset !== before?.offset) store.set(status.sessionId, state)
       const live = readJson(join(config, 'tasklist', 'live', `${status.sessionId}.json`))
       sessions.push({
@@ -352,7 +359,7 @@ export function scan({ config = defaultConfig(), pidCheck = true, store = memory
         waitingFor: clip(status.waitingFor, 120),
         statusAt: status.statusUpdatedAt ?? status.updatedAt,
         startedAt: status.startedAt,
-        ...view(state),
+        ...view(state, now, historyMs),
         approvals: Array.isArray(live?.approvals) ? live.approvals.slice(0, 4) : [],
       })
     } catch (err) {
@@ -360,7 +367,7 @@ export function scan({ config = defaultConfig(), pidCheck = true, store = memory
     }
   }
   store.prune?.(seen, now)
-  return { now, platform: process.platform, sessions, errors }
+  return { now, platform: process.platform, historyMs, sessions, errors }
 }
 
 export function parseArgs(argv) {
@@ -368,6 +375,10 @@ export function parseArgs(argv) {
   for (let i = 0; i < argv.length; i++) {
     if (argv[i] === '--config') out.config = argv[++i]
     else if (argv[i] === '--no-pid-check') out.pidCheck = false
+    else if (argv[i] === '--history-hours') {
+      const h = Number(argv[++i])
+      if (Number.isFinite(h) && h > 0) out.historyMs = Math.min(h, 24 * 31) * 60 * 60 * 1000
+    }
   }
   return out
 }

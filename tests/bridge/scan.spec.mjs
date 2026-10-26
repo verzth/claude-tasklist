@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { after, test } from 'node:test'
 
-import { advance, diskStore, readTurn, scan } from '../../bridge/lib.mjs'
+import { advance, diskStore, parseArgs, readTurn, scan } from '../../bridge/lib.mjs'
 
 const dirs = []
 after(() => dirs.forEach(d => rmSync(d, { recursive: true, force: true })))
@@ -230,4 +230,20 @@ test('the watcher keeps running with its stdin closed, and prints the sessions a
   assert.equal(alive, true, 'still running after a second')
   const first = JSON.parse(out.split('\n')[0])
   assert.deepEqual(first.sessions.map(s => s.sessionId), ['fff'])
+})
+
+test('the range is an option: a longer one reads the transcript again, further back', () => {
+  assert.equal(parseArgs(['--history-hours', '72']).historyMs, 72 * 60 * 60 * 1000)
+  assert.equal(parseArgs(['--history-hours', 'x']).historyMs, undefined)
+  const dir = mkdtempSync(join(tmpdir(), 'tasklist-'))
+  dirs.push(dir)
+  const path = join(dir, 't.jsonl')
+  writeFileSync(path, jsonl([prompt('old', 0), use('w1', 'mcp__ccd_turn__wrap_up', { recap: 'Old.' }, 1), result('w1', 1), prompt('new', 60 * 47)]))
+  const now = T0 + 48 * 60 * 60_000
+  const day = advance(undefined, path, now)
+  assert.equal(day.history.length, 0, 'two days back is outside a day')
+  const threeDays = advance(day, path, now, 72 * 60 * 60 * 1000)
+  assert.notEqual(threeDays, day, 'read again for the longer range')
+  assert.equal(threeDays.history.length, 1)
+  assert.equal(advance(threeDays, path, now).history.length, 1, 'a shorter range keeps what was read; view() trims it')
 })
