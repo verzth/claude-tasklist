@@ -48,6 +48,17 @@ export type ScannedSession = {
   approvals: LiveApproval[]
   /** Where the transcript is, so the pane can watch it while the session works. */
   transcript?: string
+  /** Tasks finished before the current one, in the last day: one per prompt the person typed. */
+  history?: PastTask[]
+}
+
+export type PastTask = {
+  promptAt?: number
+  prompt?: string
+  plan?: PlanItem[] | null
+  wrap?: Wrap | null
+  lastText?: { text?: string; at?: number }
+  endAt?: number
 }
 
 export type Scan = { now: number; platform: string; sessions: ScannedSession[]; errors: string[] }
@@ -55,6 +66,8 @@ export type Scan = { now: number; platform: string; sessions: ScannedSession[]; 
 export type Kind = 'approval' | 'decision' | 'blocked' | 'running' | 'done' | 'idle'
 
 export type Item = {
+  /** Unique per drawn row: the session's id for its current task, more for its past ones. */
+  id: string
   sessionId: string
   hostSessionId?: string
   kind: Kind
@@ -67,6 +80,8 @@ export type Item = {
   /** When the item began: the ask, the prompt, the finish. */
   at?: number
   steps?: PlanItem[]
+  /** What the person asked for this task, when they typed it. */
+  prompt?: string
   /** What a working session is doing right now: the tool call in flight. */
   activity?: string
   /** Changes when the session asks something new; an ignore holds only while it matches. */

@@ -1,11 +1,11 @@
 // node --test tests/bridge
 import assert from 'node:assert/strict'
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { appendFileSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { after, test } from 'node:test'
 
-import { readTurn, scan } from '../../bridge/scan.mjs'
+import { advance, diskStore, readTurn, scan } from '../../bridge/lib.mjs'
 
 const dirs = []
 after(() => dirs.forEach(d => rmSync(d, { recursive: true, force: true })))
@@ -59,7 +59,6 @@ test('a task list is replayed from its full list through advance, done and start
       use('p3', 'mcp__ccd_turn__update_plan', { done: [2], start: 4 }, 3),
       result('p3', 3),
     ]),
-    true,
   )
   assert.deepEqual(
     turn.plan.map(i => i.status),
@@ -79,7 +78,6 @@ test('the next-step box is read, and marks the task list done', () => {
       result('w1', 2),
       said('Built.', 3),
     ]),
-    true,
   )
   assert.equal(turn.wrap.recap, 'Built and tested.')
   assert.equal(turn.wrap.ask, 'Publish v2?')
@@ -98,7 +96,6 @@ test('a wrap-up from an earlier turn does not count for the new one', () => {
       prompt('second', 5),
       said('Working on it.', 6),
     ]),
-    true,
   )
   assert.equal(turn.wrap, null)
   assert.equal(turn.prompt, 'second')
@@ -113,30 +110,74 @@ test('an unanswered question stays listed; answered tool calls do not', () => {
       result('b1', 1),
       use('q1', 'AskUserQuestion', { questions: [{ question: 'Which DB?', header: 'DB', options: [{ label: 'Postgres' }, { label: 'MySQL' }] }] }, 2),
     ]),
-    true,
   )
   assert.equal(turn.unanswered.length, 1)
   assert.equal(turn.unanswered[0].name, 'AskUserQuestion')
   assert.deepEqual(turn.unanswered[0].input.questions[0].options, ['Postgres', 'MySQL'])
 })
 
-test('a notification turn that left nothing behind shows the turn before it', () => {
+test('a notification continues the task it belongs to; the next typed prompt starts a new one', () => {
   const turn = readTurn(
     jsonl([
       prompt('release it', 0),
       use('w1', 'mcp__ccd_turn__wrap_up', { recap: 'Released.' }, 1),
       result('w1', 1),
       prompt('<task-notification>done</task-notification>', 9),
+      said('The background check passed too.', 10),
     ]),
-    true,
   )
   assert.equal(turn.prompt, 'release it')
   assert.equal(turn.wrap.recap, 'Released.')
+  assert.equal(turn.history.length, 0)
 })
 
-test('a window that starts inside a turn asks for a larger window', () => {
-  assert.equal(readTurn(jsonl([said('half way', 1)]), false), undefined)
-  assert.equal(readTurn(jsonl([said('half way', 1)]), true).lastText.text, 'half way')
+test('finished tasks are kept as history: one per typed prompt with a task list or a next-step box', () => {
+  const turn = readTurn(
+    jsonl([
+      prompt('first', 0),
+      use('w1', 'mcp__ccd_turn__wrap_up', { recap: 'First done.' }, 1),
+      result('w1', 1),
+      prompt('just a question', 2),
+      said('An answer.', 3),
+      prompt('second', 4),
+      use('p1', 'mcp__ccd_turn__update_plan', { items: [{ content: 'A', status: 'in_progress' }] }, 5),
+      result('p1', 5),
+      use('w2', 'mcp__ccd_turn__wrap_up', { recap: 'Second done.' }, 6),
+      result('w2', 6),
+      prompt('third', 8),
+      said('Working.', 9),
+    ]),
+  )
+  assert.deepEqual(turn.history.map(h => [h.prompt, h.wrap.recap]), [['first', 'First done.'], ['second', 'Second done.']])
+  assert.deepEqual(turn.history[1].plan.map(i => i.status), ['completed'])
+  assert.equal(turn.prompt, 'third')
+})
+
+test('a transcript is read once, then only what was appended', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'tasklist-'))
+  dirs.push(dir)
+  const path = join(dir, 't.jsonl')
+  writeFileSync(path, jsonl([prompt('build', 0), use('p1', 'mcp__ccd_turn__update_plan', { items: [{ content: 'A', status: 'in_progress' }, { content: 'B', status: 'pending' }] }, 1)]))
+  const now = T0 + 10 * 60_000
+  const first = advance(undefined, path, now)
+  const offset = first.offset
+  assert.ok(offset > 0)
+  appendFileSync(path, jsonl([use('p2', 'mcp__ccd_turn__update_plan', { advance: true }, 2)]))
+  const second = advance(first, path, now)
+  assert.ok(second.offset > offset)
+  assert.deepEqual(second.open.plan.map(i => i.status), ['completed', 'in_progress'])
+  // A half-written last line waits for its end.
+  appendFileSync(path, '{"type":"assistant","timestamp":"')
+  assert.equal(advance(second, path, now).offset, second.offset)
+})
+
+test('tasks older than a day drop out of the history', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'tasklist-'))
+  dirs.push(dir)
+  const path = join(dir, 't.jsonl')
+  writeFileSync(path, jsonl([prompt('old', 0), use('w1', 'mcp__ccd_turn__wrap_up', { recap: 'Old.' }, 1), result('w1', 1), prompt('new', 60 * 23)]))
+  assert.equal(advance(undefined, path, T0 + 2 * 60_000).history.length, 1)
+  assert.equal(advance(undefined, path, T0 + 25 * 60 * 60_000).history.length, 0)
 })
 
 test('scan lists live sessions with their transcript and reported approvals', () => {
@@ -156,8 +197,9 @@ test('scan lists live sessions with their transcript and reported approvals', ()
     { sessionId: 'ccc', cwd: '/work/new', name: 'New', status: 'idle' },
     { sessionId: 'ddd', cwd: '/work/x', status: 'idle', spare: true, transcript: [prompt('x', 0)] },
   ])
-  const out = scan({ config: dir, pidCheck: false })
+  const out = scan({ config: dir, pidCheck: false, store: diskStore(dir) })
   assert.deepEqual(out.errors, [])
+  assert.deepEqual(readdirSync(join(dir, 'tasklist', 'cache')).sort(), ['aaa.json', 'bbb.json'], 'places kept for the next scan')
   assert.deepEqual(out.sessions.map(s => s.sessionId).sort(), ['aaa', 'bbb'])
   const a = out.sessions.find(s => s.sessionId === 'aaa')
   assert.equal(a.hostSessionId, 'local_aaa')

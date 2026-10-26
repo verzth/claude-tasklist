@@ -91,6 +91,7 @@ export function describeActivity(unanswered: ToolUse[] | undefined): string | un
 /** What one session needs, or what it is doing. */
 export function classify(s: ScannedSession, selfId: string): Item {
   const base = {
+    id: s.sessionId,
     sessionId: s.sessionId,
     hostSessionId: s.hostSessionId,
     name: s.name || shortPath(s.cwd) || 'Session',
@@ -142,6 +143,7 @@ export function classify(s: ScannedSession, selfId: string): Item {
     ...base,
     kind: 'done',
     title: base.name,
+    prompt: s.prompt,
     body: w?.recap ?? s.lastText?.text?.split('\n')[0],
     steps: s.plan ?? undefined,
     at,
@@ -160,8 +162,32 @@ export type View = {
 const newest = (a: Item, b: Item) => (b.at ?? 0) - (a.at ?? 0)
 const oldest = (a: Item, b: Item) => (a.at ?? 0) - (b.at ?? 0)
 
+/** The tasks a session finished before its current one, as Done rows. */
+export function pastItems(s: ScannedSession, selfId: string): Item[] {
+  const name = s.name || shortPath(s.cwd) || 'Session'
+  return (s.history ?? []).map(h => {
+    const at = h.endAt ?? h.wrap?.at ?? h.promptAt
+    return {
+      id: `${s.sessionId}@${h.promptAt ?? at}`,
+      sessionId: s.sessionId,
+      hostSessionId: s.hostSessionId,
+      kind: 'done' as const,
+      title: name,
+      body: h.wrap?.recap ?? h.lastText?.text?.split('\n')[0],
+      prompt: h.prompt,
+      name,
+      cwd: s.cwd,
+      at,
+      steps: h.plan ?? undefined,
+      fingerprint: `f:${at}`,
+      isSelf: s.sessionId === selfId,
+    }
+  })
+}
+
 export function buildView(sessions: ScannedSession[], prefs: Prefs, selfId: string, now: number): View {
   const all = sessions.map(s => classify(s, selfId))
+  const past = sessions.flatMap(s => pastItems(s, selfId))
   const needs = all.filter(i => ATTENTION.includes(i.kind))
   const isIgnored = (i: Item) => prefs.ignored[i.sessionId] === i.fingerprint
   return {
@@ -169,8 +195,9 @@ export function buildView(sessions: ScannedSession[], prefs: Prefs, selfId: stri
     attention: needs.filter(i => !isIgnored(i)).sort(oldest),
     ignored: needs.filter(isIgnored).sort(oldest),
     running: all.filter(i => i.kind === 'running').sort(newest),
-    done: all
-      .filter(i => i.kind === 'done' && (i.at ?? 0) > prefs.clearedAt && now - (i.at ?? 0) < DONE_FOR_MS)
+    // Every task finished in the last day, the current one of each session and the ones before it.
+    done: [...all.filter(i => i.kind === 'done'), ...past]
+      .filter(i => (i.at ?? 0) > prefs.clearedAt && now - (i.at ?? 0) < DONE_FOR_MS)
       .sort(newest),
     all: [...all].sort(newest),
   }

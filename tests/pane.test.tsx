@@ -95,7 +95,22 @@ function engine(on: On) {
     statusFiles: [{ name: '101.json', kind: 'file' as const, size: 10, mtimeMs: NOW, isLink: false }],
     scan: SCAN as { now: number; platform: string; errors: string[]; sessions: Record<string, unknown>[] },
     toasts: [] as string[],
+    spawned: [] as (readonly string[])[],
+    watcherEnded: false,
+    /** The watcher prints calls.scan again, as it does when a session changed. */
+    push: () => {},
   }
+  on('process.spawn', async function* (_$, e) {
+    calls.spawned.push(e.argv)
+    try {
+      for (;;) {
+        yield { stream: 'stdout' as const, text: `${JSON.stringify(calls.scan)}\n` }
+        await new Promise<void>(resolve => (calls.push = resolve))
+      }
+    } finally {
+      calls.watcherEnded = true
+    }
+  })
   on('fs.list', (_, e) => ({ value: String(e.path).endsWith('/sessions') ? calls.statusFiles : [] }))
   on('process.run', (_, e) => {
     calls.runs.push(e.argv)
@@ -382,5 +397,58 @@ test('the band keeps the button of every mod in one row and their lines in a lis
   const lines = JSON.stringify(await ui.find({ type: 'Box', key: 'mods-band-lines' }))
   expect(lines).toContain('Other · 2 red')
   expect(lines).toContain('Tasks · Checkout redesign waits for your approval')
+  await ui.unmount()
+})
+
+test('an open pane follows the sessions through the watcher, with no refresh', async ($, on) => {
+  const calls = engine(on)
+  await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
+  await settle()
+  expect(calls.spawned, 'nothing watches before the pane is drawn').toEqual([])
+
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  await settle()
+  expect(String(calls.spawned[0]?.[1])).toMatch(/\/bridge\/watch\.mjs$/)
+  expect(await ui.find({ type: 'Text', text: '• Reproduce the timeout' })).toBeTruthy()
+
+  // Nightly reaches its next step: the watcher prints a new line, and the pane shows it.
+  calls.scan = {
+    ...calls.scan,
+    sessions: withSession('nightly', {
+      plan: [
+        { content: 'Reproduce the timeout', status: 'completed' },
+        { content: 'Write the failing test', status: 'in_progress' },
+      ],
+    }),
+  }
+  calls.push()
+  await settle()
+  expect(await ui.find({ type: 'Text', text: '• Write the failing test' }), 'drawn without any refresh').toBeTruthy()
+  await ui.unmount()
+})
+
+test('Done lists every task of the last day, by what was asked, ten at a time', async ($, on) => {
+  const calls = engine(on)
+  const past = Array.from({ length: 11 }, (_, n) => ({
+    promptAt: NOW - (n + 2) * 60 * MIN,
+    prompt: `Task number ${n + 1}`,
+    wrap: { recap: `Recap ${n + 1}`, blocked: false, actions: [], at: NOW - (n + 2) * 60 * MIN + MIN },
+    endAt: NOW - (n + 2) * 60 * MIN + MIN,
+  }))
+  calls.scan = {
+    ...SCAN,
+    sessions: [session('worker', { name: 'Busy bee', wrap: { recap: 'Latest done.', blocked: false, actions: [], at: NOW - MIN }, prompt: 'Latest task', history: past })],
+  }
+  await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
+  await settle()
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  await settle()
+  expect((await ui.find({ type: 'Button', key: 'tab-done' }))?.props.label).toBe('Done 12')
+  expect((await ui.find({ type: 'Button', key: 'done-open-worker' }))?.props.label).toBe('✓ Latest task')
+  expect(await ui.find({ type: 'Text', text: 'Recap 1' })).toBeTruthy()
+  expect(await ui.find({ type: 'Text', text: 'Recap 11' }), 'the eleventh past task waits behind Show more').toBeUndefined()
+  expect((await ui.find({ type: 'Button', key: 'done-more' }))?.props.label).toBe('Show 2 more')
+  await ui.press({ key: 'done-more' })
+  expect(await ui.find({ type: 'Text', text: 'Recap 11' })).toBeTruthy()
   await ui.unmount()
 })
