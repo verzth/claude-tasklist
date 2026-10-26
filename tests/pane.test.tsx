@@ -85,10 +85,16 @@ const SCAN = {
 }
 
 function engine(on: On) {
-  mock.clock(on, { now: NOW })
+  const clock = mock.clock(on, { now: NOW })
   mock.store(on)
   mock.env(on, { HOME: '/home/u' })
-  const calls = { runs: [] as (readonly string[])[], writes: [] as { path: string; text: string }[] }
+  const calls = {
+    clock,
+    runs: [] as (readonly string[])[],
+    writes: [] as { path: string; text: string }[],
+    statusFiles: [{ name: '101.json', kind: 'file' as const, size: 10, mtimeMs: NOW, isLink: false }],
+  }
+  on('fs.list', (_, e) => ({ value: String(e.path).endsWith('/sessions') ? calls.statusFiles : [] }))
   on('process.run', (_, e) => {
     calls.runs.push(e.argv)
     const isScan = String(e.argv[1] ?? '').endsWith('/bridge/scan.mjs')
@@ -226,4 +232,23 @@ test('a query without a call id, or an allowed call, writes nothing', async ($, 
   await $.tool.check({ tool: 'Bash', input: { command: 'ls' }, tool_use_id: 'toolu_2' })
   await settle()
   expect(calls.writes).toEqual([])
+})
+
+test('a session whose status file changes is read again within seconds', async ($, on) => {
+  const calls = engine(on)
+  await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
+  await calls.clock.advance(2_000) // first look at the files
+  await calls.clock.settle()
+  const scans = () => calls.runs.filter(a => a[0] === 'node').length
+  const before = scans()
+
+  await calls.clock.advance(4_000)
+  await calls.clock.settle()
+  expect(scans(), 'nothing changed: no scan').toBe(before)
+
+  // Another session took the action you picked: it went busy and rewrote its status file.
+  calls.statusFiles = [{ ...calls.statusFiles[0]!, mtimeMs: NOW + 5_000 }]
+  await calls.clock.advance(2_000)
+  await calls.clock.settle()
+  expect(scans(), 'changed: scanned again').toBe(before + 1)
 })
