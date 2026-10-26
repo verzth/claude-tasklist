@@ -116,6 +116,16 @@ export function describeActivity(unanswered: ToolUse[] | undefined): string | un
   return what ? `${name} · ${what}` : name
 }
 
+/** A reply as a card's body: its opening, on one line, without the line already shown as the title. */
+function replyBody(text: string | undefined, ask: string): string | undefined {
+  const flat = (text ?? '')
+    .split('\n')
+    .map(l => l.replace(/\*\*|`/g, '').trim())
+    .filter(l => l && l.replace(/^(#+|[-*•]|\d+[.)])\s*/, '') !== ask)
+    .join(' · ')
+  return flat ? (flat.length > 240 ? `${flat.slice(0, 239)}…` : flat) : undefined
+}
+
 /** What one session needs, or what it is doing. */
 export function classify(s: ScannedSession, selfId: string): Item {
   const base = {
@@ -166,6 +176,10 @@ export function classify(s: ScannedSession, selfId: string): Item {
   if (w?.blocked)
     return { ...base, kind: 'blocked', title: w.ask ?? 'Blocked until you answer', body: w.recap, options: w.actions, at: w.at, fingerprint: `b:${w.at}` }
   if (w?.ask) return { ...base, kind: 'decision', title: w.ask, body: w.recap, options: w.actions, at: w.at, fingerprint: `d:${w.at}` }
+  // A plain reply (no next-step box) that asks something or lists decisions for the person.
+  const reply = s.lastText
+  if (!w && reply?.ask)
+    return { ...base, kind: 'decision', title: reply.ask, body: replyBody(reply.text, reply.ask), at: reply.at, fingerprint: `t:${reply.at}` }
   const at = w?.at ?? s.lastText?.at ?? s.lastAt ?? s.statusAt
   return {
     ...base,

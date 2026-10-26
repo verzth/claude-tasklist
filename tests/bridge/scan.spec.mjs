@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { after, test } from 'node:test'
 
-import { advance, diskStore, parseArgs, readTurn, scan } from '../../bridge/lib.mjs'
+import { advance, askLine, diskStore, parseArgs, readTurn, scan } from '../../bridge/lib.mjs'
 
 const dirs = []
 after(() => dirs.forEach(d => rmSync(d, { recursive: true, force: true })))
@@ -131,7 +131,7 @@ test('a notification continues the task it belongs to; the next typed prompt sta
   assert.equal(turn.history.length, 0)
 })
 
-test('finished tasks are kept as history: one per typed prompt with a task list or a next-step box', () => {
+test('finished tasks are kept as history: one per typed prompt that kept a task list, wrapped up or replied', () => {
   const turn = readTurn(
     jsonl([
       prompt('first', 0),
@@ -144,12 +144,17 @@ test('finished tasks are kept as history: one per typed prompt with a task list 
       result('p1', 5),
       use('w2', 'mcp__ccd_turn__wrap_up', { recap: 'Second done.' }, 6),
       result('w2', 6),
+      prompt('interrupted', 7),
       prompt('third', 8),
       said('Working.', 9),
     ]),
   )
-  assert.deepEqual(turn.history.map(h => [h.prompt, h.wrap.recap]), [['first', 'First done.'], ['second', 'Second done.']])
-  assert.deepEqual(turn.history[1].plan.map(i => i.status), ['completed'])
+  assert.deepEqual(
+    turn.history.map(h => [h.prompt, h.wrap?.recap ?? h.lastText?.text]),
+    [['first', 'First done.'], ['just a question', 'An answer.'], ['second', 'Second done.']],
+    'a prompt that got no answer at all is left out',
+  )
+  assert.deepEqual(turn.history[2].plan.map(i => i.status), ['completed'])
   assert.equal(turn.prompt, 'third')
 })
 
@@ -259,4 +264,25 @@ test('the shared settings file is passed through with the scan, and left out whe
   assert.deepEqual(scan({ config: dir, pidCheck: false, store: mem }).settings, settings)
   writeFileSync(join(dir, 'tasklist', 'settings.json'), '{"half')
   assert.equal(scan({ config: dir, pidCheck: false, store: mem }).settings, undefined, 'a file caught mid-write is skipped')
+})
+
+test('a reply asks the person when it ends with a question or hands a decision back', () => {
+  // A question in the last lines.
+  assert.equal(askLine('Done with 1 and 2.\n\nShould I merge to develop and push?'), 'Should I merge to develop and push?')
+  assert.equal(askLine('Saran saya: cek nomor 1 dulu. **Mau yang mana?**'), 'Saran saya: cek nomor 1 dulu. Mau yang mana?')
+  // Deciding wording anywhere, in English or Indonesian; the line comes back without markdown.
+  assert.equal(askLine('Masih ada.\n\n**Butuh keputusan kamu**\n1. **Toko:** RevenueCat atau langsung.'), 'Butuh keputusan kamu')
+  assert.equal(askLine('Built and tested.\nPromoting to main needs your go-ahead.\nNothing else changed.'), 'Promoting to main needs your go-ahead.')
+  assert.equal(askLine('- Tolong konfirmasi nama domainnya.'), 'Tolong konfirmasi nama domainnya.')
+  // Not asking: a statement, a question early in a long explanation, or a question inside code.
+  assert.equal(askLine('All tests pass. The release is up.'), undefined)
+  assert.equal(askLine('Why did it fail? The port was taken.\nI moved it to 8081.\nIt runs now.\nTests pass.'), undefined)
+  assert.equal(askLine('Run this:\n```\nread -p "Continue?"\n```'), undefined)
+  assert.equal(askLine('We decided on gRPC last week, so the client is generated.'), undefined)
+})
+
+test('the line a reply asks with is kept with the turn, and with its history entry', () => {
+  const turn = readTurn(jsonl([prompt('anything left?', 0), said('Two things.\n\nShould I do 1 and 2 now?', 1), prompt('yes', 2), said('Both done.', 3)]))
+  assert.equal(turn.history[0].lastText.ask, 'Should I do 1 and 2 now?')
+  assert.equal(turn.lastText.ask, undefined)
 })

@@ -574,3 +574,38 @@ test('a malformed settings file changes nothing', async ($, on) => {
   expect((await ui.find({ type: 'Button', key: 'notify' }))?.props.label).toBe('Notify: every step')
   await ui.unmount()
 })
+
+test('a plain reply that asks something is a decision; one that does not is done', async ($, on) => {
+  const calls = engine(on)
+  calls.scan = {
+    ...calls.scan,
+    sessions: [
+      ...calls.scan.sessions,
+      session('billing', {
+        name: 'Billing launch',
+        prompt: 'anything left?',
+        promptAt: NOW - 6 * MIN,
+        lastText: { text: 'Masih ada.\n\n**Butuh keputusan kamu**\n1. **Toko:** RevenueCat atau langsung.', ask: 'Butuh keputusan kamu', at: NOW - 5 * MIN },
+      }),
+      session('explain', {
+        name: 'Explain the cache',
+        prompt: 'how does the cache work?',
+        promptAt: NOW - 9 * MIN,
+        lastText: { text: 'It keeps the place per transcript.', at: NOW - 8 * MIN },
+      }),
+    ],
+  }
+  await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
+  await settle()
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  await settle()
+  expect(await ui.find({ type: 'Text', text: 'Butuh keputusan kamu' }), 'the asking line is the card title').toBeTruthy()
+  expect(await ui.find({ type: 'Text', text: /Toko: RevenueCat/ }), 'the reply is its body').toBeTruthy()
+  expect((await ui.find({ type: 'Button', key: 'tab-overview' }))?.props.label).toBe('Needs you 4')
+  expect((await ui.find({ type: 'Button', key: 'done-open-explain' }))?.props.label).toBe('✓ how does the cache work?')
+
+  // Ignore holds until the session replies again.
+  await ui.press({ key: 'ignore-billing' })
+  expect((await ui.find({ type: 'Button', key: 'tab-overview' }))?.props.label).toBe('Needs you 3')
+  await ui.unmount()
+})

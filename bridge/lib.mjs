@@ -31,13 +31,13 @@ const DAY = 24 * 60 * 60 * 1000
 export const HISTORY_MS = DAY // how far back finished tasks are kept, unless the caller says otherwise
 const HISTORY_CAP = 200 // tasks a state holds at most before trimming
 // Tasks kept per session, and how far back the first read of a transcript may go, grow with the range.
-const historyMax = ms => Math.min(100, 20 * Math.max(1, Math.ceil(ms / DAY)))
+const historyMax = ms => Math.min(150, 40 * Math.max(1, Math.ceil(ms / DAY)))
 const backfillMax = ms => (ms > DAY ? 160 << 20 : 48 << 20)
 const CHUNK = 2 << 20
 const TEXT_MAX = 600
 const INPUT_KEYS = 8
 const PENDING_MAX = 10
-const STATE_V = 2
+const STATE_V = 3 // 3: plain replies are tasks too, and carry the line that asks
 const CACHE_STALE_MS = 2 * 24 * 60 * 60 * 1000
 
 const PLAN_TOOL = /(^|__)update_plan$/
@@ -142,6 +142,44 @@ function applyPlan(items, input) {
   return next
 }
 
+// ---------- does a reply ask something of the person? ----------
+
+// Wording that hands a decision or an answer back to the person, in English and Indonesian.
+const ASK_WORDS = [
+  /\bkeputusan\b/i,
+  /\bdecide\b/i,
+  /\bdecisions?\s+(for you|needed|from you|you need)\b/i,
+  /\byour (decision|call|approval|go-ahead|input|answer)\b/i,
+  /\bneeds? you\b/i,
+  /\bneeds? your\b/i,
+  /\bwaiting (on|for) you\b/i,
+  /\b(let me know|please (confirm|choose|pick|decide))\b/i,
+  /\b(butuh|perlu|menunggu|tunggu) (persetujuan|konfirmasi|jawaban|pilihan)\b/i,
+  /\b(silakan|tolong|mohon) (pilih|konfirmasi|putuskan|jawab)\b/i,
+]
+
+const plainLine = line =>
+  line
+    .replace(/`([^`]*)`/g, '$1')
+    .replace(/\*\*|__/g, '')
+    .replace(/^\s*(#+|[-*•]|\d+[.)])\s*/, '')
+    .trim()
+
+/**
+ * The line of a reply that asks the person something: a question in its last few lines,
+ * else the first line with asking or deciding wording. Code is left out.
+ */
+export function askLine(text) {
+  if (typeof text !== 'string') return undefined
+  const lines = text
+    .replace(/```[\s\S]*?(```|$)/g, '')
+    .split('\n')
+    .map(plainLine)
+    .filter(Boolean)
+  const question = lines.slice(-3).findLast(l => /\?[)"'”’*_]*$/.test(l))
+  return clip(question ?? lines.find(l => ASK_WORDS.some(w => w.test(l))), 200)
+}
+
 const allDone = items => items?.map(i => ({ ...i, status: 'completed' })) ?? null
 
 export const newState = (path, historyMs = HISTORY_MS) => ({ v: STATE_V, path, historyMs, offset: 0, plan: null, open: null, history: [] })
@@ -151,11 +189,11 @@ function newTurn(m) {
   return { promptAt: at(m), prompt, quiet: !!m && prompt === undefined, active: false, plan: null, planTouched: false, wrap: null, lastText: null, pending: {}, lastAt: at(m) }
 }
 
-/** A task worth remembering once its turn is over: it kept a task list or ended with a next-step box. */
+/** A task worth remembering once its turn is over: it kept a task list, ended with a next-step box, or replied. */
 function closeTurn(state) {
   const t = state.open
   state.open = null
-  if (!t || !(t.wrap || t.planTouched)) return
+  if (!t || !(t.wrap || t.planTouched || t.lastText)) return
   state.history.push({ promptAt: t.promptAt, prompt: t.prompt, plan: t.plan, wrap: t.wrap, lastText: t.lastText, endAt: t.wrap?.at ?? t.lastAt })
   if (state.history.length > HISTORY_CAP) state.history = state.history.slice(-HISTORY_CAP / 2)
 }
@@ -176,7 +214,8 @@ export function applyLine(state, m) {
   if (when) t.lastAt = when
   for (const b of blocks(m)) {
     if (m.type === 'assistant' && b.type === 'text' && b.text?.trim()) {
-      t.lastText = { text: clip(b.text), at: when }
+      const ask = askLine(b.text)
+      t.lastText = { text: clip(b.text), at: when, ...(ask ? { ask } : {}) }
       t.active = true
     }
     if (m.type === 'assistant' && b.type === 'tool_use') {
