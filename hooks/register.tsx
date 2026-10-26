@@ -15,10 +15,9 @@ import {
 } from './model'
 
 const PANE = 'tasklist'
-const TICK_MS = 5_000
-const BUSY_EVERY_MS = 5_000 // pane open and a session working
-const IDLE_EVERY_MS = 60_000 // pane open, every session idle
-const CLOSED_EVERY_MS = 30_000 // pane closed: only the band above the prompt reads it
+const TICK_MS = 2_000 // how often the session files are checked for a change (a directory listing, no scan)
+const BUSY_EVERY_MS = 5_000 // pane open and a session working: steps move without any status change
+const IDLE_EVERY_MS = 60_000 // otherwise a full scan at least this often
 const SCAN_TIMEOUT_MS = 15_000
 
 const scanState = atom({ plugin: 'tasklist', key: 'scan' } as const, null)
@@ -30,6 +29,7 @@ const selfId = atom({ plugin: 'tasklist', key: 'selfId' } as const, '')
 
 let isOpen = false
 let lastScanAt = 0
+let lastSignature = ''
 let scanning: Promise<void> | undefined
 let timer: { cancel: () => void } | undefined
 let home = ''
@@ -107,12 +107,30 @@ async function runScan($: EngineInterface) {
   return scanning
 }
 
+/**
+ * Names and change times of the status files and the approval files: a session that
+ * starts or ends a turn, waits for you or is answered rewrites one of them.
+ */
+async function signature($: EngineInterface): Promise<string> {
+  const { configDir: dir } = await paths($)
+  const parts: string[] = []
+  for (const sub of ['sessions', 'tasklist/live']) {
+    const entries = await $.fs.list(`${dir}/${sub}`).catch(() => [])
+    for (const e of entries) if (e.name.endsWith('.json')) parts.push(`${sub}/${e.name}:${e.mtimeMs}`)
+  }
+  return parts.sort().join('|')
+}
+
 async function tick($: EngineInterface) {
+  if (scanning) return
+  const sig = await signature($)
+  const changed = sig !== lastSignature
+  lastSignature = sig
   const now = await $.clock.now()
   const scan = await read($, scanState)
   const working = scan?.sessions.some(s => s.status !== 'idle') ?? false
-  const every = isOpen ? (working ? BUSY_EVERY_MS : IDLE_EVERY_MS) : CLOSED_EVERY_MS
-  if (now - lastScanAt >= every - 500) await runScan($)
+  const every = isOpen && working ? BUSY_EVERY_MS : IDLE_EVERY_MS
+  if (changed || now - lastScanAt >= every - 500) await runScan($)
 }
 
 // ---------- prefs ----------
@@ -221,8 +239,8 @@ export const register: Register = on => {
         pending.clear()
         reportLive($)
       }
-      // A session that just finished is news for the band in every other session.
-      if (!isOpen) $.clock.after(1_500, () => void runScan($))
+      // This session's own next-step box is in its transcript now, not in a status file.
+      $.clock.after(1_500, () => void runScan($))
     }
     return done
   })
@@ -531,7 +549,7 @@ export const register: Register = on => {
           allSection()
         )}
         <Text dimColor size="footnote">
-          {`Sessions on this machine. Refreshes every ${BUSY_EVERY_MS / 1000} s while one is working, every minute otherwise. Nothing is sent to a model.`}
+          {`Sessions on this machine. Refreshes as soon as a session changes, and every ${BUSY_EVERY_MS / 1000} s while one is working. Nothing is sent to a model.`}
         </Text>
       </Box>
     )

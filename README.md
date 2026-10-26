@@ -40,7 +40,7 @@ Requires Node.js 18 or newer on `PATH`: the session scan runs as a small Node sc
 
 Ignore and Clear list only change this list. They never touch the session itself.
 
-The pane refreshes every 5 seconds while a session is working and every minute when all are idle. While the pane is closed, the button above the prompt refreshes every 30 seconds and right after a turn ends.
+Every 2 seconds the plugin checks whether any session's status file or approval file changed (a directory listing, nothing more), and reads the sessions again as soon as one did: a session that starts working, waits for you, gets an answer or finishes shows up within a few seconds. While a session is working the pane also reads them every 5 seconds, since its steps move without any status change; otherwise at least once a minute.
 
 ## Where each item comes from
 
