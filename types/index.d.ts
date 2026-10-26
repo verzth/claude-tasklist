@@ -1,0 +1,98 @@
+// What bridge/scan.mjs prints, and what the pane draws from it.
+
+export type PlanItem = { content: string; status: 'pending' | 'in_progress' | 'completed' | string }
+
+export type Wrap = {
+  recap?: string
+  ask?: string
+  blocked: boolean
+  actions: string[]
+  at?: number
+}
+
+export type ToolUse = {
+  id?: string
+  name: string
+  input: Record<string, unknown>
+  at?: number
+  agent?: boolean
+}
+
+/** An approval a session's own copy of the mod reported (written by the tool.check hook). */
+export type LiveApproval = {
+  toolUseId: string
+  tool: string
+  input: Record<string, unknown>
+  at: number
+  agentId?: string
+}
+
+export type ScannedSession = {
+  sessionId: string
+  hostSessionId?: string
+  pid?: number
+  name?: string
+  cwd?: string
+  entrypoint?: string
+  status: 'busy' | 'idle' | 'waiting' | string
+  waitingFor?: string
+  statusAt?: number
+  startedAt?: number
+  promptAt?: number
+  prompt?: string
+  plan?: PlanItem[] | null
+  wrap?: Wrap | null
+  lastText?: { text?: string; at?: number }
+  unanswered?: ToolUse[]
+  lastAt?: number
+  approvals: LiveApproval[]
+}
+
+export type Scan = { now: number; platform: string; sessions: ScannedSession[]; errors: string[] }
+
+export type Kind = 'approval' | 'decision' | 'blocked' | 'running' | 'done' | 'idle'
+
+export type Item = {
+  sessionId: string
+  hostSessionId?: string
+  kind: Kind
+  /** The question, command or session name, depending on the kind. */
+  title: string
+  body?: string
+  options?: string[]
+  name: string
+  cwd?: string
+  /** When the item began: the ask, the prompt, the finish. */
+  at?: number
+  steps?: PlanItem[]
+  /** Changes when the session asks something new; an ignore holds only while it matches. */
+  fingerprint: string
+  isSelf: boolean
+}
+
+export type Tab = 'overview' | 'running' | 'done' | 'all'
+
+export type Prefs = {
+  /** sessionId -> the fingerprint ignored */
+  ignored: Record<string, string>
+  /** Done items that finished at or before this are hidden. */
+  clearedAt: number
+  showIgnored: boolean
+  /** sessionId -> steps shown (true) or hidden (false); unset follows the default */
+  expanded: Record<string, boolean>
+  /** section id -> folded */
+  folded: Record<string, boolean>
+}
+
+declare module 'claude-code' {
+  interface PluginState {
+    tasklist: {
+      scan: Scan | null
+      scanError: string | null
+      tab: Tab
+      prefs: Prefs
+      refreshing: boolean
+      selfId: string
+    }
+  }
+}

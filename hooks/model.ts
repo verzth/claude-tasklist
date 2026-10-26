@@ -1,0 +1,204 @@
+// Turns the scan into the items the pane draws. Pure functions, no engine calls.
+
+import type { Item, Kind, LiveApproval, PlanItem, Prefs, ScannedSession, ToolUse } from '../types'
+
+export const DONE_FOR_MS = 24 * 60 * 60 * 1000 // Done recently keeps a finish for a day
+const ATTENTION: Kind[] = ['approval', 'decision', 'blocked']
+
+export const DEFAULT_PREFS: Prefs = { ignored: {}, clearedAt: 0, showIgnored: false, expanded: {}, folded: {} }
+
+const firstLine = (s: unknown, n = 160) => {
+  if (typeof s !== 'string') return undefined
+  const line = s.trim().split('\n')[0] ?? ''
+  return line.length > n ? `${line.slice(0, n - 1)}…` : line
+}
+
+/** `mcp__server__tool_name` -> `server · tool name` */
+export function toolLabel(tool: string): string {
+  const m = /^mcp__(.+?)__(.+)$/.exec(tool)
+  if (!m?.[1] || !m[2]) return tool
+  const server = m[1].replace(/^plugin[_-]|^[0-9a-f]{8}-[0-9a-f-]{27}$/, '') || 'connector'
+  return `${server} · ${m[2].replace(/_/g, ' ')}`
+}
+
+/** A one-line "what it wants to do" and, where the tool gives one, why. */
+export function describeTool(tool: string, input: Record<string, unknown>): { title: string; body: string } {
+  const why = firstLine(input.description, 240)
+  switch (tool) {
+    case 'Bash':
+    case 'PowerShell':
+      return { title: `Allow: ${firstLine(input.command) ?? 'a shell command'}`, body: why ?? 'Claude wants to run a shell command.' }
+    case 'Edit':
+    case 'MultiEdit':
+    case 'Write':
+    case 'NotebookEdit':
+      return { title: `Allow: ${tool === 'Write' ? 'write' : 'edit'} ${shortPath(String(input.file_path ?? input.notebook_path ?? ''))}`, body: why ?? 'Claude wants to change a file.' }
+    case 'Read':
+      return { title: `Allow: read ${shortPath(String(input.file_path ?? ''))}`, body: why ?? 'Claude wants to read a file outside the allowed folders.' }
+    case 'WebFetch':
+      return { title: `Allow: fetch ${firstLine(input.url) ?? 'a web page'}`, body: why ?? 'Claude wants to fetch a web page.' }
+    case 'ExitPlanMode':
+      return { title: 'Approve the plan', body: firstLine(input.plan, 240)?.replace(/^#+\s*/, '') ?? 'Claude has a plan ready for review.' }
+    default: {
+      const arg = Object.entries(input).find(([k, v]) => typeof v === 'string' && k !== 'description')?.[1]
+      return { title: `Allow: ${toolLabel(tool)}${arg ? ` · ${firstLine(arg, 80)}` : ''}`, body: why ?? `Claude wants to use ${toolLabel(tool)}.` }
+    }
+  }
+}
+
+export function shortPath(p: string | undefined, home?: string): string {
+  if (!p) return ''
+  if (home && (p === home || p.startsWith(`${home}/`))) return `~${p.slice(home.length)}`
+  return p.replace(/^\/(Users|home)\/[^/]+(?=\/|$)/, '~')
+}
+
+const isQuestion = (t: ToolUse) => t.name === 'AskUserQuestion'
+const isPlanApproval = (t: ToolUse) => t.name === 'ExitPlanMode'
+
+function questionItem(t: ToolUse): Pick<Item, 'title' | 'body' | 'options'> {
+  const qs = (t.input.questions as { question?: string; header?: string; options?: string[] }[] | undefined) ?? []
+  const q = qs[0]
+  return {
+    title: q?.question ?? 'Claude has a question for you',
+    body: qs.length > 1 ? `${qs.length} questions in this prompt.` : q?.header,
+    options: q?.options?.filter(Boolean) ?? [],
+  }
+}
+
+/** Approvals still open: the newest first; ones from before this turn are stale. */
+function openApprovals(s: ScannedSession): LiveApproval[] {
+  return s.approvals.filter(a => a.at >= (s.promptAt ?? 0)).sort((a, b) => b.at - a.at)
+}
+
+/** What one session needs, or what it is doing. */
+export function classify(s: ScannedSession, selfId: string): Item {
+  const base = {
+    sessionId: s.sessionId,
+    hostSessionId: s.hostSessionId,
+    name: s.name || shortPath(s.cwd) || 'Session',
+    cwd: s.cwd,
+    isSelf: s.sessionId === selfId,
+  }
+  const working = s.status !== 'idle'
+  const unanswered = s.unanswered ?? []
+
+  if (working) {
+    const question = unanswered.find(isQuestion)
+    if (question)
+      return { ...base, kind: 'decision', ...questionItem(question), at: question.at, fingerprint: `q:${question.id ?? question.at}` }
+    const approval = openApprovals(s)[0]
+    if (approval) {
+      const kind: Kind = approval.tool === 'AskUserQuestion' ? 'decision' : 'approval'
+      const text = kind === 'decision' ? questionItem({ name: approval.tool, input: approval.input }) : describeTool(approval.tool, approval.input)
+      return { ...base, kind, ...text, at: approval.at, fingerprint: `a:${approval.toolUseId}` }
+    }
+    const plan = unanswered.find(isPlanApproval)
+    if (plan) return { ...base, kind: 'approval', ...describeTool(plan.name, plan.input), at: plan.at, fingerprint: `p:${plan.id ?? plan.at}` }
+    if (s.status === 'waiting')
+      return {
+        ...base,
+        kind: 'approval',
+        title: s.waitingFor ? s.waitingFor.charAt(0).toUpperCase() + s.waitingFor.slice(1) : 'Waiting for you',
+        body: 'The session shows a prompt and waits for your answer.',
+        at: s.statusAt,
+        fingerprint: `w:${s.statusAt}`,
+      }
+    return {
+      ...base,
+      kind: 'running',
+      title: base.name,
+      body: s.plan?.length ? undefined : s.prompt,
+      steps: s.plan ?? undefined,
+      at: s.promptAt ?? s.statusAt,
+      fingerprint: `r:${s.promptAt}`,
+    }
+  }
+
+  const w = s.wrap
+  if (w?.blocked)
+    return { ...base, kind: 'blocked', title: w.ask ?? 'Blocked until you answer', body: w.recap, options: w.actions, at: w.at, fingerprint: `b:${w.at}` }
+  if (w?.ask) return { ...base, kind: 'decision', title: w.ask, body: w.recap, options: w.actions, at: w.at, fingerprint: `d:${w.at}` }
+  const at = w?.at ?? s.lastText?.at ?? s.lastAt ?? s.statusAt
+  return {
+    ...base,
+    kind: 'done',
+    title: base.name,
+    body: w?.recap ?? s.lastText?.text?.split('\n')[0],
+    steps: s.plan ?? undefined,
+    at,
+    fingerprint: `f:${at}`,
+  }
+}
+
+export type View = {
+  attention: Item[]
+  ignored: Item[]
+  running: Item[]
+  done: Item[]
+  all: Item[]
+}
+
+const newest = (a: Item, b: Item) => (b.at ?? 0) - (a.at ?? 0)
+const oldest = (a: Item, b: Item) => (a.at ?? 0) - (b.at ?? 0)
+
+export function buildView(sessions: ScannedSession[], prefs: Prefs, selfId: string, now: number): View {
+  const all = sessions.map(s => classify(s, selfId))
+  const needs = all.filter(i => ATTENTION.includes(i.kind))
+  const isIgnored = (i: Item) => prefs.ignored[i.sessionId] === i.fingerprint
+  return {
+    // The longest waiting first: it has waited the longest.
+    attention: needs.filter(i => !isIgnored(i)).sort(oldest),
+    ignored: needs.filter(isIgnored).sort(oldest),
+    running: all.filter(i => i.kind === 'running').sort(newest),
+    done: all
+      .filter(i => i.kind === 'done' && (i.at ?? 0) > prefs.clearedAt && now - (i.at ?? 0) < DONE_FOR_MS)
+      .sort(newest),
+    all: [...all].sort(newest),
+  }
+}
+
+/** "4 min", "2 h", "3 d" */
+export function ago(ms: number): string {
+  const s = Math.max(0, Math.round(ms / 1000))
+  if (s < 60) return `${s} s`
+  const m = Math.round(s / 60)
+  if (m < 60) return `${m} min`
+  const h = Math.round(m / 60)
+  if (h < 48) return `${h} h`
+  return `${Math.round(h / 24)} d`
+}
+
+export function clock(ms: number): string {
+  const d = new Date(ms)
+  return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`
+}
+
+/** "since 09:58" today, "since Oct 24" before. */
+export function since(at: number, now: number): string {
+  const same = new Date(at).toDateString() === new Date(now).toDateString()
+  return same ? clock(at) : new Date(at).toLocaleDateString('en-GB', { day: 'numeric', month: 'short' })
+}
+
+export function stepSummary(steps: PlanItem[] | undefined): { index: number; total: number; current?: PlanItem; done: number } | undefined {
+  if (!steps?.length) return undefined
+  const cur = steps.findIndex(s => s.status === 'in_progress')
+  const done = steps.filter(s => s.status === 'completed').length
+  const index = cur >= 0 ? cur : Math.min(done, steps.length - 1)
+  return { index, total: steps.length, current: steps[index], done }
+}
+
+const BAND_ORDER: Kind[] = ['approval', 'blocked', 'decision']
+
+/** The line the band above the prompt shows: an approval first, as it holds a session up. */
+export function bandText(items: Item[]): string | undefined {
+  const first = [...items].sort((a, b) => BAND_ORDER.indexOf(a.kind) - BAND_ORDER.indexOf(b.kind))[0]
+  if (!first) return undefined
+  const what = first.kind === 'approval' ? 'waits for your approval' : first.kind === 'blocked' ? 'is blocked' : 'waits for a decision'
+  return `${first.name} ${what}${items.length > 1 ? ` · ${items.length - 1} more` : ''}`
+}
+
+export function continueUrl(item: Pick<Item, 'hostSessionId'>): string | undefined {
+  return item.hostSessionId && /^local_[A-Za-z0-9-]{1,64}$/.test(item.hostSessionId)
+    ? `claude://code/continue?session=${item.hostSessionId}&source=tasklist`
+    : undefined
+}
