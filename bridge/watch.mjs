@@ -5,7 +5,8 @@
 //
 // Cheap per check: the status files and the approval files are read, and of each
 // transcript only what was appended since the last check (lib.mjs keeps the place
-// in memory). It exits when its parent goes away or its stdin closes.
+// in memory). It exits when its parent goes away or is told to stop (SIGTERM). Its
+// stdin may be closed from the start (the plugin host gives it none), so that is no signal.
 //
 // Usage: node watch.mjs [--config <dir>] [--every <ms>]
 
@@ -57,11 +58,9 @@ function saveAndExit() {
   process.exit(0)
 }
 
-process.stdin.on('end', saveAndExit)
-process.stdin.on('error', saveAndExit)
-process.stdin.resume()
 process.on('SIGTERM', saveAndExit)
 process.on('SIGINT', saveAndExit)
+process.on('SIGHUP', saveAndExit)
 
 check()
 setInterval(check, EVERY)
