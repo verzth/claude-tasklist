@@ -25,7 +25,7 @@ claude plugin marketplace add https://git.verzth.work/ai/claude-tasklist.git
 claude plugin install tasklist@claude-tasklist
 ```
 
-Then run `/reload-plugins` (or start a new session) and open the pane with the **Tasks** button above the prompt, or `/tasks`.
+Then run `/reload-plugins` (or start a new session) and open the pane with the **Tasks** button above the prompt, or `/tasklist`. (The command is not `/tasks`: in the desktop app that opens its own Background tasks panel.)
 
 Requires Node.js 18 or newer on `PATH`: the session reader runs as a small Node script (`bridge/scan.mjs`, and `bridge/watch.mjs` while the pane is open).
 
@@ -34,7 +34,7 @@ Requires Node.js 18 or newer on `PATH`: the session reader runs as a small Node 
 | Control | What it does |
 | --- | --- |
 | **Tasks N** (above the prompt) | Opens the pane. N counts what other sessions need from you. |
-| `/tasks` | Opens the pane. `/tasks refresh` reads the sessions again now. `/tasks demo` fills the pane with made-up sessions to try it out; run it again to see your own. |
+| `/tasklist` | Opens the pane. `/tasklist refresh` reads the sessions again now. `/tasklist demo` fills the pane with made-up sessions to try it out; run it again to see your own. |
 | **Needs you / Running / Done / All** | The first tab shows the three sections together; the others show one list each. |
 | **Open session →** | Opens that session in the desktop app (`claude://code/continue?session=…`). Sessions started in a terminal have no such link. |
 | **Ignore** | Hides a Needs-you card until that session asks something new: a new question, approval or blocker brings it back. **N ignored · Show** lists the hidden ones, with **Unignore**. |

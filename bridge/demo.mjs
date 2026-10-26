@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // Writes a made-up set of sessions, in the same files Claude Code writes, so the pane can
-// be tried (and photographed) without real sessions: `/tasks demo` points the scanner here.
+// be tried (and photographed) without real sessions: `/tasklist demo` points the scanner here.
 // Times are relative to now; folders are under the home folder; nothing here is real.
 //
 // Usage: node demo.mjs <dir>
