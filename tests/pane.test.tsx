@@ -195,7 +195,7 @@ test('the band counts what other sessions need and opens the pane', async ($, on
   await settle()
   const band = await $.ui.mount({ ...BAND, surface: 'desktop' })
   expect((await band.find({ type: 'Button', key: 'open-tasks' }))?.props.label).toBe('Tasks 3')
-  expect((await band.find({ type: 'Text', text: /Checkout redesign/ }))?.text).toBe('● Checkout redesign waits for your approval · 2 more')
+  expect((await band.find({ type: 'Text', text: /Checkout redesign/ }))?.text).toBe('Tasks · Checkout redesign waits for your approval · 2 more')
   await band.unmount()
 })
 
@@ -339,7 +339,7 @@ test('the band shows what is running when nothing needs you, and the pane shows 
   await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
   await settle()
   const band = await $.ui.mount({ ...BAND, surface: 'desktop' })
-  expect((await band.find({ type: 'Text', text: /running/ }))?.text).toBe('● 1 running · Build: step 2/2: Run the tests')
+  expect((await band.find({ type: 'Text', text: /running/ }))?.text).toBe('Tasks · 1 running · Build: step 2/2: Run the tests')
   await band.unmount()
   const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
   expect((await ui.find({ type: 'Text', text: /▸/ }))?.text).toBe('▸ Bash · Run the unit tests')
@@ -355,4 +355,32 @@ test('a step this session reaches is written at once for the other sessions', as
   const last = JSON.parse(calls.writes.at(-1)?.text ?? '{}')
   expect(calls.writes.at(-1)?.path).toBe('/home/u/.claude/tasklist/live/self.json')
   expect(last.progressAt).toBeGreaterThan(0)
+})
+
+test('the band keeps the button of every mod in one row and their lines in a list below', async ($, on) => {
+  engine(on)
+  // Another mod beneath drew the band in the shared layout: a button and a line.
+  on('ui.render', { component: 'AbovePrompt' }, ($, e) => {
+    const { Box, Button, Text } = $.ui.resolve(e)
+    return (
+      <Box key="mods-band" flexDirection="column">
+        <Box key="mods-band-buttons" flexDirection="row">
+          <Button key="open-other" label="Other" onPress={() => undefined} />
+        </Box>
+        <Box key="mods-band-lines" flexDirection="column">
+          <Text>Other · 2 red</Text>
+        </Box>
+      </Box>
+    )
+  })
+  await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
+  await settle()
+  const ui = await $.ui.mount({ ...BAND, surface: 'desktop' })
+  const row = await ui.find({ type: 'Box', key: 'mods-band-buttons' })
+  const labels = ((row as unknown as { children?: { props?: { label?: string } }[] })?.children ?? []).map(c => c.props?.label)
+  expect(labels).toEqual(['Other', 'Tasks 3'])
+  const lines = JSON.stringify(await ui.find({ type: 'Box', key: 'mods-band-lines' }))
+  expect(lines).toContain('Other · 2 red')
+  expect(lines).toContain('Tasks · Checkout redesign waits for your approval')
+  await ui.unmount()
 })

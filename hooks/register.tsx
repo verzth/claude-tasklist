@@ -2,6 +2,7 @@ import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Register, RenderChildren } from 'claude-code'
 
 import type { Item, LiveApproval, Prefs, Scan, Tab } from '../types'
+import { band } from './band'
 import {
   ago,
   bandText,
@@ -316,14 +317,13 @@ export const register: Register = on => {
     const others = view?.attention.filter(i => !i.isSelf) ?? []
     const text = bandText(others)
     const running = text ? undefined : runningText(view?.running ?? [])
-    return (
-      <Box key="tasklist-band" flexDirection="row" flexWrap="wrap" alignItems="center" columnGap={1} rowGap={1}>
-        {previous}
-        <Button key="open-tasks" label={others.length ? `Tasks ${others.length}` : 'Tasks'} onPress={() => void openPane($)} />
-        {text ? <Text color="warning">{`● ${text}`}</Text> : null}
-        {running ? <Text color="success">{`● ${running}`}</Text> : null}
-      </Box>
-    )
+    const line = text ?? running
+    return band(
+      Box as unknown as (p: Record<string, unknown>) => unknown,
+      previous,
+      [<Button key="open-tasks" label={others.length ? `Tasks ${others.length}` : 'Tasks'} onPress={() => void openPane($)} />],
+      line ? [<Text color={text ? 'warning' : 'success'} wrap="truncate-end">{`Tasks · ${line}`}</Text>] : [],
+    ) as ReturnType<typeof Box>
   })
 
   // ---------- the pane ----------
