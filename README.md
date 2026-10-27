@@ -81,6 +81,7 @@ Other plugins can draw in the same band above the prompt. Plugins that follow th
 
 - Approvals, and step changes the moment they happen, come only from sessions that have this plugin loaded. A session started before you installed it shows them after `/reload-plugins`; until then its steps still show, within a few seconds.
 - A plain reply counts as asking by its wording alone, so now and then a reply that only mentions a decision shows up in Needs you. **Ignore** hides it until the session replies again.
+- A session in bypass permissions mode (or *don't ask*) settles its asks on its own, so they are not shown as approvals. The mode is read from the session's hook events, so a session's first ask can show briefly before its mode is known.
 - After you approve a long-running command, its card stays until the command finishes: the plugin hears about the call again only when it ends.
 - `CLAUDE_CONFIG_DIR` is honoured when it is set; otherwise `~/.claude` is read.
 

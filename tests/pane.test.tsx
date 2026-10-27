@@ -139,6 +139,9 @@ function engine(on: On) {
   })
   on('ui.log', () => ({ value: undefined }))
   on('session.start', (_, e) => ({ cwd: e.cwd }))
+  // Nothing to decide: these only tell the plugin the session's permission mode.
+  on('classic.UserPromptSubmit', () => ({}))
+  on('classic.PermissionRequest', () => ({}))
   return calls
 }
 
@@ -633,4 +636,33 @@ test('/tasklist demo reads made-up sessions, and leaves the real settings alone'
   await settle()
   expect(calls.spawned.at(-1)).not.toContain('--no-pid-check')
   await ui.unmount()
+})
+
+test('in bypass mode an ask is answered by the mode, so it is never reported as waiting', async ($, on) => {
+  const calls = engine(on)
+  on('tool.check', () => ({ decision: 'ask' }))
+  await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
+  await $.classic.UserPromptSubmit({ prompt: 'open the site', permission_mode: 'bypassPermissions' })
+  await $.tool.check({ tool: 'mcp__claude-in-chrome__browser_batch', input: { actions: '[]' }, tool_use_id: 'toolu_b' })
+  await settle()
+  expect(calls.writes.filter(w => w.path.endsWith('/live/self.json'))).toEqual([])
+
+  // Back in the default mode, an ask waits for the person again.
+  await $.classic.UserPromptSubmit({ prompt: 'deploy it', permission_mode: 'default' })
+  await $.tool.check({ tool: 'Bash', input: { command: 'make deploy' }, tool_use_id: 'toolu_d' })
+  await settle()
+  expect(JSON.parse(calls.writes.at(-1)?.text ?? '{}').approvals?.[0]?.toolUseId).toBe('toolu_d')
+})
+
+test('an ask reported before the mode was known is cleared when its request shows bypass mode', async ($, on) => {
+  const calls = engine(on)
+  on('tool.check', () => ({ decision: 'ask' }))
+  await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
+  await $.tool.check({ tool: 'mcp__claude-in-chrome__browser_batch', input: { actions: '[]' }, tool_use_id: 'toolu_c' })
+  await settle()
+  expect(JSON.parse(calls.writes.at(-1)?.text ?? '{}').approvals).toHaveLength(1)
+
+  await $.classic.PermissionRequest({ tool_name: 'mcp__claude-in-chrome__browser_batch', tool_input: { actions: '[]' }, permission_mode: 'bypassPermissions' })
+  await settle()
+  expect(JSON.parse(calls.writes.at(-1)?.text ?? '{}').approvals).toEqual([])
 })
