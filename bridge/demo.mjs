@@ -59,7 +59,7 @@ const sessions = [
       ...step('r2', 30),
       ...step('r3', 22),
       ...wrap('r4', { recap: 'Release notes and the version bump are ready on the release branch.', ask: 'Publish release 2.4.0?', actions: [{ label: 'Publish now' }, { label: 'Try it first' }] }, 18),
-      said('Release 2.4.0 is ready to go.', 18),
+      said('Release 2.4.0 is ready to go. Left for after the release:\n\n1. Announce it in the changelog\n2. Close the 2.4 milestone\n3. Plan the 2.4.1 bug fixes', 18),
     ],
   },
   {
@@ -121,6 +121,33 @@ const sessions = [
   },
 ]
 
+// The made-up Later list: options kept from the sessions above. Its ids match the pane's
+// (hooks/model.ts laterId), so an option kept here shows "In Later" on its card.
+function laterId(sessionId, text) {
+  let h = 5381
+  for (let i = 0; i < text.length; i++) h = ((h * 33) ^ text.charCodeAt(i)) >>> 0
+  return `${sessionId}:${h.toString(36)}`
+}
+const kept = (sessionId, text, min, doneMin) => {
+  const s = sessions.find(x => x.id === sessionId)
+  return {
+    id: laterId(sessionId, text),
+    text,
+    sessionId,
+    hostSessionId: `local_${sessionId}`,
+    name: s.name,
+    cwd: s.cwd,
+    at: NOW - min * MIN,
+    ...(doneMin === undefined ? {} : { doneAt: NOW - doneMin * MIN }),
+  }
+}
+const later = [
+  kept('demo-mobile', 'Add a test for an expired token on resume', 68),
+  kept('demo-screens', 'Make the screenshots for tablets too', 98),
+  kept('demo-release', 'Plan the 2.4.1 bug fixes', 17),
+  kept('demo-mobile', 'Note the refresh rule in the API docs', 66, 9),
+]
+
 rmSync(dir, { recursive: true, force: true })
 for (const sub of ['sessions', 'projects', 'tasklist/live']) mkdirSync(join(dir, sub), { recursive: true })
 sessions.forEach((s, n) => {
@@ -139,4 +166,5 @@ sessions.forEach((s, n) => {
   writeFileSync(join(folder, `${s.id}.jsonl`), `${s.transcript.map(m => JSON.stringify(m)).join('\n')}\n`)
   if (s.live) writeFileSync(join(dir, 'tasklist', 'live', `${s.id}.json`), JSON.stringify({ sessionId: s.id, approvals: s.live, updatedAt: NOW }))
 })
+writeFileSync(join(dir, 'later.json'), JSON.stringify(later))
 process.stdout.write(`${dir}\n`)

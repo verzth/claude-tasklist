@@ -1,6 +1,6 @@
 // Turns the scan into the items the pane draws. Pure functions, no engine calls.
 
-import type { Item, Kind, LiveApproval, Notify, PlanItem, Prefs, ScannedSession, Shared, ToolUse } from '../types'
+import type { Item, Kind, LaterEntry, LiveApproval, Notify, PlanItem, Prefs, ScannedSession, Shared, ToolUse } from '../types'
 
 const HOUR = 60 * 60 * 1000
 /** The ranges Done recently cycles through, in hours. */
@@ -9,16 +9,30 @@ export const historyLabel = (h: number) => (h < 48 ? `${h} h` : `${Math.round(h 
 export const nextHistory = (h: number) => HISTORY_CHOICES[(HISTORY_CHOICES.indexOf(h) + 1) % HISTORY_CHOICES.length] ?? 24
 const ATTENTION: Kind[] = ['approval', 'decision', 'blocked']
 
-export const DEFAULT_PREFS: Prefs = { ignored: {}, clearedAt: 0, showIgnored: false, expanded: {}, folded: {}, notify: 'all', historyHours: 24 }
+export const DEFAULT_PREFS: Prefs = { ignored: {}, clearedAt: 0, showIgnored: false, expanded: {}, folded: {}, notify: 'all', historyHours: 24, later: [] }
 
 // ---------- settings shared by every session ----------
 
-export const sharedOf = (p: Prefs): Shared => ({ ignored: p.ignored, clearedAt: p.clearedAt, notify: p.notify, historyHours: p.historyHours })
+export const sharedOf = (p: Prefs): Shared => ({ ignored: p.ignored, clearedAt: p.clearedAt, notify: p.notify, historyHours: p.historyHours, later: p.later })
+
+const DAY = 24 * HOUR
+/** Later entries kept at most; entries marked done are kept as long as Done recently can reach. */
+export const LATER_MAX = 100
+export const pruneLater = (later: LaterEntry[], now: number) =>
+  later.filter(l => l.doneAt === undefined || now - l.doneAt < 7 * DAY).slice(-LATER_MAX)
+
+/** The id of a listed option: the same text from the same session is the same entry. */
+export function laterId(sessionId: string, text: string): string {
+  let h = 5381
+  for (let i = 0; i < text.length; i++) h = ((h * 33) ^ text.charCodeAt(i)) >>> 0
+  return `${sessionId}:${h.toString(36)}`
+}
 
 export const sameShared = (a: Prefs, b: Prefs) =>
   a.clearedAt === b.clearedAt &&
   a.notify === b.notify &&
   a.historyHours === b.historyHours &&
+  JSON.stringify(a.later) === JSON.stringify(b.later) &&
   JSON.stringify(Object.entries(a.ignored).sort()) === JSON.stringify(Object.entries(b.ignored).sort())
 
 /** The shared settings file, checked field by field: anything malformed is left out. */
@@ -32,7 +46,25 @@ export function readShared(raw: unknown): (Partial<Shared> & { updatedAt: number
   if (typeof r.clearedAt === 'number' && Number.isFinite(r.clearedAt)) out.clearedAt = r.clearedAt
   if (r.notify === 'all' || r.notify === 'important' || r.notify === 'off') out.notify = r.notify
   if (typeof r.historyHours === 'number' && HISTORY_CHOICES.includes(r.historyHours)) out.historyHours = r.historyHours
+  if (Array.isArray(r.later)) out.later = r.later.filter(isLaterEntry).slice(-LATER_MAX)
   return out
+}
+
+const isNum = (v: unknown): v is number => typeof v === 'number' && Number.isFinite(v)
+const isOptStr = (v: unknown) => v === undefined || typeof v === 'string'
+function isLaterEntry(v: unknown): v is LaterEntry {
+  if (!v || typeof v !== 'object') return false
+  const l = v as Record<string, unknown>
+  return (
+    typeof l.id === 'string' &&
+    typeof l.text === 'string' &&
+    typeof l.sessionId === 'string' &&
+    typeof l.name === 'string' &&
+    isNum(l.at) &&
+    isOptStr(l.cwd) &&
+    isOptStr(l.hostSessionId) &&
+    (l.doneAt === undefined || isNum(l.doneAt))
+  )
 }
 
 const firstLine = (s: unknown, n = 160) => {
@@ -117,11 +149,11 @@ export function describeActivity(unanswered: ToolUse[] | undefined): string | un
 }
 
 /** A reply as a card's body: its opening, on one line, without the line already shown as the title. */
-function replyBody(text: string | undefined, ask: string): string | undefined {
+function replyBody(text: string | undefined, ask: string, listed?: boolean): string | undefined {
   const flat = (text ?? '')
     .split('\n')
     .map(l => l.replace(/\*\*|`/g, '').trim())
-    .filter(l => l && l.replace(/^(#+|[-*•]|\d+[.)])\s*/, '') !== ask)
+    .filter(l => l && l.replace(/^(#+|[-*•]|\d+[.)])\s*/, '') !== ask && !(listed && /^\d+[.)]\s/.test(l)))
     .join(' · ')
   return flat ? (flat.length > 240 ? `${flat.slice(0, 239)}…` : flat) : undefined
 }
@@ -173,13 +205,15 @@ export function classify(s: ScannedSession, selfId: string): Item {
   }
 
   const w = s.wrap
-  if (w?.blocked)
-    return { ...base, kind: 'blocked', title: w.ask ?? 'Blocked until you answer', body: w.recap, options: w.actions, at: w.at, fingerprint: `b:${w.at}` }
-  if (w?.ask) return { ...base, kind: 'decision', title: w.ask, body: w.recap, options: w.actions, at: w.at, fingerprint: `d:${w.at}` }
-  // A plain reply (no next-step box) that asks something or lists decisions for the person.
   const reply = s.lastText
+  // The numbered list the turn's last reply ended with.
+  const listed = reply?.options?.length ? { listed: reply.options } : {}
+  if (w?.blocked)
+    return { ...base, kind: 'blocked', title: w.ask ?? 'Blocked until you answer', body: w.recap, options: w.actions, ...listed, at: w.at, fingerprint: `b:${w.at}` }
+  if (w?.ask) return { ...base, kind: 'decision', title: w.ask, body: w.recap, options: w.actions, ...listed, at: w.at, fingerprint: `d:${w.at}` }
+  // A plain reply (no next-step box) that asks something or lists decisions for the person.
   if (!w && reply?.ask)
-    return { ...base, kind: 'decision', title: reply.ask, body: replyBody(reply.text, reply.ask), at: reply.at, fingerprint: `t:${reply.at}` }
+    return { ...base, kind: 'decision', title: reply.ask, body: replyBody(reply.text, reply.ask, !!reply.options?.length), ...listed, at: reply.at, fingerprint: `t:${reply.at}` }
   const at = w?.at ?? s.lastText?.at ?? s.lastAt ?? s.statusAt
   return {
     ...base,
@@ -195,6 +229,8 @@ export function classify(s: ScannedSession, selfId: string): Item {
 
 export type View = {
   attention: Item[]
+  /** Kept for later and not done yet, the oldest first. */
+  later: Item[]
   ignored: Item[]
   running: Item[]
   done: Item[]
@@ -227,6 +263,24 @@ export function pastItems(s: ScannedSession, selfId: string): Item[] {
   })
 }
 
+/** Later entries as rows: open ones (kind idle) for the Later list, done ones for Done recently. */
+export function laterItems(later: LaterEntry[], selfId: string): Item[] {
+  return later.map(l => ({
+    id: `later-${l.id}`,
+    laterId: l.id,
+    sessionId: l.sessionId,
+    hostSessionId: l.hostSessionId,
+    kind: l.doneAt === undefined ? ('idle' as const) : ('done' as const),
+    title: l.text,
+    prompt: l.doneAt === undefined ? undefined : l.text,
+    name: l.name,
+    cwd: l.cwd,
+    at: l.doneAt ?? l.at,
+    fingerprint: `l:${l.id}`,
+    isSelf: l.sessionId === selfId,
+  }))
+}
+
 export function buildView(sessions: ScannedSession[], prefs: Prefs, selfId: string, now: number): View {
   const all = sessions.map(s => classify(s, selfId))
   const past = sessions.flatMap(s => pastItems(s, selfId))
@@ -238,7 +292,8 @@ export function buildView(sessions: ScannedSession[], prefs: Prefs, selfId: stri
     ignored: needs.filter(isIgnored).sort(oldest),
     running: all.filter(i => i.kind === 'running').sort(newest),
     // Every task finished in the last day, the current one of each session and the ones before it.
-    done: [...all.filter(i => i.kind === 'done'), ...past]
+    later: laterItems(prefs.later ?? [], selfId).filter(i => i.kind === 'idle'),
+    done: [...all.filter(i => i.kind === 'done'), ...past, ...laterItems(prefs.later ?? [], selfId).filter(i => i.kind === 'done')]
       .filter(i => (i.at ?? 0) > prefs.clearedAt && now - (i.at ?? 0) < (prefs.historyHours || 24) * HOUR)
       .sort(newest),
     all: [...all].sort(newest),

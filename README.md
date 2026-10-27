@@ -2,7 +2,8 @@
 
 A pane beside the chat that lists every Claude Code session on this machine, sorted by what it needs from you:
 
-- **Needs you**: a session waiting for your approval (a command, a file edit, a plan), a decision (a question it asked, the next-step box it ended its turn with, or a reply that asks you something or hands a decision back), or a session that says it is blocked without you. Each card shows what is asked, why, which session and folder, and how long it has waited.
+- **Needs you**: a session waiting for your approval (a command, a file edit, a plan), a decision (a question it asked, the next-step box it ended its turn with, or a reply that asks you something or hands a decision back), or a session that says it is blocked without you. Each card shows what is asked, why, which session and folder, and how long it has waited. When the reply ends with a numbered list (options, or what is left to do), each item is on the card with **+ Later**.
+- **Later**: the items you kept with **+ Later**, from any session. They stay after you answer the session, and after it ends, until you mark them **✓ Done** or **Remove** them.
 - **Running**: sessions that are working, with their task list (steps done, the current step, what comes next, a progress bar) and the tool call in flight right now, such as `▸ Bash · Run the unit tests`.
 - **Done recently**: the tasks finished in the last 24 hours, one row per request you typed (a session that did three things today shows three), with what you asked, which session, and its recap. The range can be set to 6 hours, 24 hours, 3 days or 7 days.
 - **All**: every session and its state.
@@ -45,7 +46,9 @@ Requires Node.js 18 or newer on `PATH`: the session reader runs as a small Node 
 | --- | --- |
 | **Tasks N** (above the prompt) | Opens the pane. N counts what other sessions need from you. |
 | `/tasklist` | Opens the pane. `/tasklist refresh` reads the sessions again now. `/tasklist demo` fills the pane with made-up sessions to try it out; run it again to see your own. |
-| **Needs you / Running / Done / All** | The first tab shows the three sections together; the others show one list each. |
+| **Needs you / Later / Running / Done / All** | The first tab shows the sections together; the others show one list each. |
+| **+ Later** | Keeps an item of a reply's numbered list in Later. The card then says *In Later*. |
+| **✓ Done** / **Remove** (in Later) | Done moves the item to Done recently; Remove drops it. |
 | **Open session →** | Opens that session in the desktop app (`claude://code/continue?session=…`). Sessions started in a terminal have no such link. |
 | **Ignore** | Hides a Needs-you card until that session asks something new: a new question, approval or blocker brings it back. **N ignored · Show** lists the hidden ones, with **Unignore**. |
 | **Clear list** | Empties Done recently. A session that finishes again shows up anew. |
@@ -57,7 +60,7 @@ Requires Node.js 18 or newer on `PATH`: the session reader runs as a small Node 
 
 Ignore and Clear list only change this list. They never touch the session itself.
 
-Ignore, Clear list, Notify and the range are shared by every session: set them in one pane, and the panes and buttons of the other sessions follow within a second or two. Which steps and sections are shown stays with each pane.
+Ignore, Clear list, Notify, the range and the Later list are shared by every session: set them in one pane, and the panes and buttons of the other sessions follow within a second or two. Which steps and sections are shown stays with each pane.
 
 While the pane is open, a small watcher (`bridge/watch.mjs`) checks every session about once a second and updates the pane whenever something changed: a step reached, a tool started or finished, a question, a finish. There is no need to press Refresh. Each check is cheap: of each transcript, only what was appended since the last check is read.
 
@@ -73,6 +76,7 @@ Other plugins can draw in the same band above the prompt. Plugins that follow th
 | Tasks and steps | The session's transcript (`~/.claude/projects/…/<session>.jsonl`): each request you typed starts a task, and its task list is replayed from the session's own updates. A background task's notification continues the task it belongs to. The first read goes back as far as Done recently reaches (at most 48 MB of transcript for a day or less, 160 MB for longer); after that, only what was appended is read. |
 | Decision | The next-step box a turn ended with (a question with answer buttons), a question the session is waiting on (`AskUserQuestion`), or a plain reply that asks something: a question in its last lines, or wording that hands a decision back, such as *decide*, *needs your go-ahead*, *let me know*, *keputusan* or *tolong konfirmasi*. |
 | Blocked | A turn that ended saying it cannot go on without you. |
+| Listed items | The numbered list (counted from 1, at least two items) that the session's last reply ends with, with at most a few lines after it. Lists inside code, and lists followed by more explanation, are left out. |
 | Running tool | The last tool call in the transcript that has no result yet. |
 | Approval | Reported by each session's own copy of this plugin: when a tool call has to wait for your permission, the session writes it to `~/.claude/tasklist/live/<session>.json` and clears it once the call is answered or the turn ends. A terminal session waiting on a dialog is read from its status file. |
 | Done | Each finished request the session answered, with its recap from the next-step box, or the start of its reply. Each session keeps up to 40 tasks per day of the range, 150 at most. |
@@ -82,6 +86,7 @@ Other plugins can draw in the same band above the prompt. Plugins that follow th
 - Approvals, and step changes the moment they happen, come only from sessions that have this plugin loaded. A session started before you installed it shows them after `/reload-plugins`; until then its steps still show, within a few seconds.
 - A plain reply counts as asking by its wording alone, so now and then a reply that only mentions a decision shows up in Needs you. **Ignore** hides it until the session replies again.
 - A session in bypass permissions mode (or *don't ask*) settles its asks on its own, so they are not shown as approvals. The mode is read from the session's hook events, so a session's first ask can show briefly before its mode is known.
+- The pane cannot tell which listed item a session went on to do, so nothing leaves Later on its own: mark it done or remove it.
 - After you approve a long-running command, its card stays until the command finishes: the plugin hears about the call again only when it ends.
 - `CLAUDE_CONFIG_DIR` is honoured when it is set; otherwise `~/.claude` is read.
 
@@ -91,7 +96,7 @@ Everything stays on this machine. The pane reads local files and writes only:
 
 - `~/.claude/tasklist/live/<session>.json`: the tool name and a short excerpt of its input, such as the command, while it waits for your approval.
 - `~/.claude/tasklist/cache/<session>.json`: where the reader stopped in each transcript, and short summaries of the tasks within the range. Dropped two days after the session ends.
-- `~/.claude/tasklist/settings.json`: the settings every session shares (ignored cards, when the list was cleared, the Notify choice and the range).
+- `~/.claude/tasklist/settings.json`: the settings every session shares (ignored cards, when the list was cleared, the Notify choice, the range), and the Later list: each item's text, its session's name and folder, and when it was kept or done. Items marked done are dropped after 7 days.
 - In the plugin's own storage, per session: which steps and sections are shown.
 
 Nothing is uploaded or sent to a model.

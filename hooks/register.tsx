@@ -1,7 +1,7 @@
 import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Register, RenderChildren } from 'claude-code'
 
-import type { Item, LiveApproval, Prefs, Scan, Tab } from '../types'
+import type { Item, LaterEntry, LiveApproval, Prefs, Scan, Tab } from '../types'
 import { band } from './band'
 import {
   ago,
@@ -12,9 +12,11 @@ import {
   continueUrl,
   DEFAULT_PREFS,
   historyLabel,
+  laterId,
   nextHistory,
   NOTIFY_LABEL,
   NOTIFY_NEXT,
+  pruneLater,
   readShared,
   runningText,
   sameShared,
@@ -57,6 +59,7 @@ const noteMode = (mode: unknown) => {
 }
 let settingsAt = 0 // updatedAt of the shared settings this session last applied or wrote
 let demoDir: string | undefined // `/tasklist demo`: made-up sessions instead of the real ones
+let demoLater: LaterEntry[] = [] // and their made-up Later list
 const OWN_PROGRESS = /(^|__)(update_plan|wrap_up)$/
 const MAX_TOASTS = 3
 
@@ -238,7 +241,7 @@ async function signature($: EngineInterface): Promise<string> {
 }
 
 /** The demo is shown whole: what was ignored or cleared in the real list does not apply to it. */
-const forView = (p: Prefs): Prefs => (demoDir ? { ...p, ignored: {}, clearedAt: 0 } : p)
+const forView = (p: Prefs): Prefs => (demoDir ? { ...p, ignored: {}, clearedAt: 0, later: demoLater } : p)
 
 /** Turns the demo on or off; the sessions are read again from where they now come from. */
 async function toggleDemo($: EngineInterface): Promise<string> {
@@ -249,6 +252,12 @@ async function toggleDemo($: EngineInterface): Promise<string> {
     const run = await $.process.run(['node', `${$.plugin.root}/bridge/demo.mjs`, dir], { timeoutMs: SCAN_TIMEOUT_MS })
     if (run.exitCode !== 0) return `Could not write the demo sessions: ${run.stderr.trim().split('\n').at(-1) || `exit code ${run.exitCode}`}`
     demoDir = dir
+    try {
+      const raw = JSON.parse(String(await $.fs.read(`${dir}/later.json`)))
+      demoLater = readShared({ later: raw, updatedAt: 0 })?.later ?? []
+    } catch {
+      demoLater = []
+    }
   }
   await update($, scanState, () => null) // no toasts for the switch itself
   rescanForRange($)
@@ -323,7 +332,9 @@ async function writeSettings($: EngineInterface, p: Prefs, at: number) {
   // Ignores of sessions that have ended are dropped, so the file stays small.
   const live = (await read($, scanState))?.sessions
   const ignored = live ? Object.fromEntries(Object.entries(p.ignored).filter(([id]) => live.some(s => s.sessionId === id))) : p.ignored
-  await $.fs.write(await settingsPath($), `${JSON.stringify({ ...sharedOf({ ...p, ignored }), updatedAt: at })}\n`)
+  // Later entries stay after their session ends: they are the person's to finish.
+  const later = pruneLater(p.later ?? [], at)
+  await $.fs.write(await settingsPath($), `${JSON.stringify({ ...sharedOf({ ...p, ignored, later }), updatedAt: at })}\n`)
 }
 
 async function setPrefs($: EngineInterface, fn: (p: Prefs) => Prefs) {
@@ -334,9 +345,14 @@ async function setPrefs($: EngineInterface, fn: (p: Prefs) => Prefs) {
     return
   }
   const probe = fn(before)
-  if (demoDir && (probe.clearedAt !== before.clearedAt || JSON.stringify(probe.ignored) !== JSON.stringify(before.ignored))) {
-    // The demo's cards are made up: hiding them must not change the real list's settings.
-    $.ui.toast('Ignore and Clear list are off in the demo.')
+  if (
+    demoDir &&
+    (probe.clearedAt !== before.clearedAt ||
+      JSON.stringify(probe.ignored) !== JSON.stringify(before.ignored) ||
+      JSON.stringify(probe.later) !== JSON.stringify(before.later))
+  ) {
+    // The demo's cards are made up: hiding or keeping them must not change the real list's settings.
+    $.ui.toast('Ignore, Later and Clear list are off in the demo.')
     return
   }
   // A shared setting: start from the file as it is now, so a change another session made a moment ago is kept.
@@ -577,6 +593,18 @@ export const register: Register = on => {
     const toggleSteps = (i: Item, shown: boolean) => () => void setPrefs($, x => ({ ...x, expanded: { ...x.expanded, [i.sessionId]: !shown } }))
     const clearDone = () => void setPrefs($, x => ({ ...x, clearedAt: now }))
     const open = (i: Item) => () => void openSession($, i)
+    const shownLater = forView(p).later ?? []
+    const keptIds = new Set(shownLater.map(l => l.id))
+    const keep = (i: Item, text: string) => () =>
+      void setPrefs($, x => {
+        const id = laterId(i.sessionId, text)
+        if ((x.later ?? []).some(l => l.id === id)) return x
+        const entry: LaterEntry = { id, text, sessionId: i.sessionId, name: i.name, at: now, ...(i.hostSessionId ? { hostSessionId: i.hostSessionId } : {}), ...(i.cwd ? { cwd: i.cwd } : {}) }
+        return { ...x, later: [...(x.later ?? []), entry] }
+      })
+    const markDone = (i: Item) => () =>
+      void setPrefs($, x => ({ ...x, later: (x.later ?? []).map(l => (l.id === i.laterId ? { ...l, doneAt: now } : l)) }))
+    const dropLater = (i: Item) => () => void setPrefs($, x => ({ ...x, later: (x.later ?? []).filter(l => l.id !== i.laterId) }))
 
     const where = (i: Item) => [i.isSelf ? `${i.name} (this session)` : i.name, shortPath(i.cwd, home)].filter(Boolean).join(' · ')
 
@@ -621,6 +649,25 @@ export const register: Register = on => {
           <Text weight="semibold">{i.title}</Text>
           {i.body ? <Text>{i.body}</Text> : null}
           {i.options?.length ? <Text dimColor>{`Options: ${i.options.join('  ·  ')}`}</Text> : null}
+          {i.listed?.length
+            ? i.listed.map((text, n) => {
+                const kept = keptIds.has(laterId(i.sessionId, text))
+                return (
+                  <Box key={`listed-${i.sessionId}-${n}`} flexDirection="row" justifyContent="space-between" alignItems="center" columnGap={1}>
+                    <Box flexDirection="column" flexShrink={1}>
+                      <Text>{`${n + 1}. ${text}`}</Text>
+                    </Box>
+                    {kept ? (
+                      <Text dimColor size="caption">
+                        In Later
+                      </Text>
+                    ) : (
+                      <Button key={`keep-${i.sessionId}-${n}`} plain label="+ Later" onPress={keep(i, text)} />
+                    )}
+                  </Box>
+                )
+              })
+            : null}
           <Text dimColor size="caption">
             {where(i)}
           </Text>
@@ -701,6 +748,39 @@ export const register: Register = on => {
             {i.body}
           </Text>
         ) : null}
+      </Box>
+    )
+
+    const laterCard = (i: Item) => (
+      <Box key={`later-${i.id}`} flexDirection="column" gap="xs" padding={1} borderStyle="round" borderColor="subtle">
+        <Box flexDirection="row" justifyContent="space-between">
+          <Text color="suggestion" weight="bold" size="caption">
+            LATER
+          </Text>
+          <Text dimColor size="caption">
+            {i.at === undefined ? '' : `kept ${ago(now - i.at)} ago`}
+          </Text>
+        </Box>
+        <Text weight="semibold">{i.title}</Text>
+        <Text dimColor size="caption">
+          {where(i)}
+        </Text>
+        <Box flexDirection="row" columnGap={1}>
+          {i.isSelf ? null : <Button key={`later-open-${i.id}`} label="Open session →" onPress={open(i)} />}
+          <Button key={`later-done-${i.id}`} variant="primary" label="✓ Done" onPress={markDone(i)} />
+          <Button key={`later-drop-${i.id}`} plain label="Remove" onPress={dropLater(i)} />
+        </Box>
+      </Box>
+    )
+
+    const laterSection = () => (
+      <Box flexDirection="column" gap="sm">
+        {sectionHead('later', 'Later', view.later.length, <Text dimColor size="caption">until marked done</Text>)}
+        {p.folded.later ? null : view.later.length ? (
+          view.later.map(laterCard)
+        ) : (
+          <Text dimColor>Nothing kept for later. A reply that ends with a numbered list shows each item with + Later.</Text>
+        )}
       </Box>
     )
 
@@ -805,6 +885,7 @@ export const register: Register = on => {
 
     const tabs: [Tab, string, number][] = [
       ['overview', 'Needs you', view.attention.length],
+      ['later', 'Later', view.later.length],
       ['running', 'Running', view.running.length],
       ['done', 'Done', view.done.length],
       ['all', 'All', view.all.length],
@@ -838,9 +919,12 @@ export const register: Register = on => {
         {current === 'overview' ? (
           <Box flexDirection="column" gap="md">
             {needsSection()}
+            {view.later.length ? laterSection() : null}
             {runningSection()}
             {doneSection()}
           </Box>
+        ) : current === 'later' ? (
+          laterSection()
         ) : current === 'running' ? (
           runningSection()
         ) : current === 'done' ? (
