@@ -42,7 +42,7 @@ export type ScannedSession = {
   prompt?: string
   plan?: PlanItem[] | null
   wrap?: Wrap | null
-  lastText?: { text?: string; at?: number; ask?: string }
+  lastText?: { text?: string; at?: number; ask?: string; options?: string[] }
   unanswered?: ToolUse[]
   lastAt?: number
   approvals: LiveApproval[]
@@ -57,7 +57,7 @@ export type PastTask = {
   prompt?: string
   plan?: PlanItem[] | null
   wrap?: Wrap | null
-  lastText?: { text?: string; at?: number; ask?: string }
+  lastText?: { text?: string; at?: number; ask?: string; options?: string[] }
   endAt?: number
 }
 
@@ -83,6 +83,10 @@ export type Item = {
   title: string
   body?: string
   options?: string[]
+  /** The numbered list the session's last reply ended with: options or follow-ups, each of which can be kept for later. */
+  listed?: string[]
+  /** For a Later entry: its id in the shared list. */
+  laterId?: string
   name: string
   cwd?: string
   /** When the item began: the ask, the prompt, the finish. */
@@ -97,7 +101,7 @@ export type Item = {
   isSelf: boolean
 }
 
-export type Tab = 'overview' | 'running' | 'done' | 'all'
+export type Tab = 'overview' | 'later' | 'running' | 'done' | 'all'
 
 export type Prefs = {
   /** sessionId -> the fingerprint ignored */
@@ -113,12 +117,29 @@ export type Prefs = {
   notify: Notify
   /** How far back Done recently reaches, in hours. */
   historyHours: number
+  /** Options and follow-ups kept for later, from any session. */
+  later: LaterEntry[]
+}
+
+/** An option or follow-up a session listed, kept until it is marked done or removed. */
+export type LaterEntry = {
+  id: string
+  text: string
+  sessionId: string
+  hostSessionId?: string
+  /** The session's name and folder when it was kept: the session may be gone by the time it is done. */
+  name: string
+  cwd?: string
+  /** When it was kept. */
+  at: number
+  /** When it was marked done: it then shows in Done recently. */
+  doneAt?: number
 }
 
 export type Notify = 'all' | 'important' | 'off'
 
 /** The settings every session shares, kept in <config>/tasklist/settings.json. The rest of Prefs is per session. */
-export type Shared = Pick<Prefs, 'ignored' | 'clearedAt' | 'notify' | 'historyHours'>
+export type Shared = Pick<Prefs, 'ignored' | 'clearedAt' | 'notify' | 'historyHours' | 'later'>
 
 declare module 'claude-code' {
   interface PluginState {

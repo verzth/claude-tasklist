@@ -1,11 +1,11 @@
 // node --test tests/bridge
 import assert from 'node:assert/strict'
-import { appendFileSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
+import { appendFileSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { after, test } from 'node:test'
 
-import { advance, askLine, diskStore, parseArgs, readTurn, scan } from '../../bridge/lib.mjs'
+import { advance, askLine, diskStore, optionLines, parseArgs, readTurn, scan } from '../../bridge/lib.mjs'
 
 const dirs = []
 after(() => dirs.forEach(d => rmSync(d, { recursive: true, force: true })))
@@ -301,4 +301,22 @@ test('the demo sessions read as every kind of card, with no errors', async () =>
   assert.equal(by['demo-migrate'].wrap.blocked, true)
   assert.equal(by['demo-nightly'].unanswered.at(-1).name, 'Bash')
   assert.equal(by['demo-mobile'].history.length, 1)
+  assert.deepEqual(by['demo-release'].lastText.options, ['Announce it in the changelog', 'Close the 2.4 milestone', 'Plan the 2.4.1 bug fixes'])
+  const later = JSON.parse(readFileSync(join(dir, 'later.json'), 'utf8'))
+  assert.equal(later.length, 4)
+  assert.ok(later.every(l => out.sessions.some(s => s.sessionId === l.sessionId)), 'every kept item belongs to a demo session')
+})
+
+test('the numbered list a reply ends with is read as its options', () => {
+  assert.deepEqual(optionLines('Two ways:\n\n1. **Cards:** show them on the card\n2. `Later` list\n   with a done button\n\nWhich one?'), [
+    'Cards: show them on the card',
+    'Later list',
+  ])
+  assert.deepEqual(optionLines('1) one\n2) two\n3) three'), ['one', 'two', 'three'])
+  // A list in the middle of an explanation, a lone item, a list not counted from 1, and code are not options.
+  assert.deepEqual(optionLines('Steps:\n1. read\n2. write\n\nThen a\nlong\nexplanation\nfollows\nhere.'), [])
+  assert.deepEqual(optionLines('Only:\n1. this one'), [])
+  assert.deepEqual(optionLines('3. three\n4. four'), [])
+  assert.deepEqual(optionLines('```\n1. a\n2. b\n```'), [])
+  assert.deepEqual(optionLines(undefined), [])
 })

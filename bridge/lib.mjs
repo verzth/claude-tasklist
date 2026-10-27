@@ -37,7 +37,7 @@ const CHUNK = 2 << 20
 const TEXT_MAX = 600
 const INPUT_KEYS = 8
 const PENDING_MAX = 10
-const STATE_V = 3 // 3: plain replies are tasks too, and carry the line that asks
+const STATE_V = 4 // 3: plain replies are tasks too, and carry the line that asks; 4: and the numbered list they end with
 const CACHE_STALE_MS = 2 * 24 * 60 * 60 * 1000
 
 const PLAN_TOOL = /(^|__)update_plan$/
@@ -180,6 +180,42 @@ export function askLine(text) {
   return clip(question ?? lines.find(l => ASK_WORDS.some(w => w.test(l))), 200)
 }
 
+const OPTION_MAX = 8
+const AFTER_LIST_MAX = 4 // lines a reply may say after its list for the list to count as its last words
+
+/**
+ * The numbered list a reply ends with: the options or follow-ups it leaves the person, such as
+ * "1. Fix the band  2. Add a test". A list followed by more than a few lines is part of the
+ * explanation, not what is left to do, and is left out. Code is left out.
+ */
+export function optionLines(text) {
+  if (typeof text !== 'string') return []
+  const lines = text
+    .replace(/```[\s\S]*?(```|$)/g, '')
+    .split('\n')
+    .filter(l => l.trim())
+  let end = -1
+  for (let n = lines.length - 1; n >= 0 && n >= lines.length - 1 - AFTER_LIST_MAX - 6; n--)
+    if (/^\s{0,3}\d+[.)]\s+\S/.test(lines[n])) {
+      end = n
+      break
+    }
+  if (end < 0 || lines.length - 1 - end > AFTER_LIST_MAX) return []
+  // Walk up the list: its items, and the lines that continue an item (indented or bulleted under it).
+  const items = []
+  for (let n = end; n >= 0; n--) {
+    const m = /^\s{0,3}(\d+)[.)]\s+(.*)$/.exec(lines[n])
+    if (m) items.unshift({ num: Number(m[1]), text: m[2] })
+    else if (!/^\s{2,}\S|^\s*[-*•]\s/.test(lines[n])) break
+  }
+  // Only a list counted 1, 2, 3…: a stray "2024." or a single line is not a list of options.
+  if (items.length < 2 || items.some((it, i) => it.num !== items[0].num + i) || items[0].num !== 1) return []
+  return items
+    .slice(0, OPTION_MAX)
+    .map(it => clip(plainLine(it.text).replace(/:$/, ''), 160))
+    .filter(Boolean)
+}
+
 const allDone = items => items?.map(i => ({ ...i, status: 'completed' })) ?? null
 
 export const newState = (path, historyMs = HISTORY_MS) => ({ v: STATE_V, path, historyMs, offset: 0, plan: null, open: null, history: [] })
@@ -215,7 +251,8 @@ export function applyLine(state, m) {
   for (const b of blocks(m)) {
     if (m.type === 'assistant' && b.type === 'text' && b.text?.trim()) {
       const ask = askLine(b.text)
-      t.lastText = { text: clip(b.text), at: when, ...(ask ? { ask } : {}) }
+      const options = optionLines(b.text)
+      t.lastText = { text: clip(b.text), at: when, ...(ask ? { ask } : {}), ...(options.length ? { options } : {}) }
       t.active = true
     }
     if (m.type === 'assistant' && b.type === 'tool_use') {

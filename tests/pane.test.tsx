@@ -1,5 +1,6 @@
 import { expect, mock, test } from 'claude-code/testing'
 import type { CommandRunInput, On } from 'claude-code'
+import type { Shared } from '../types'
 
 const PANE = {
   plugin: 'tasklist',
@@ -495,7 +496,7 @@ test('the Done range cycles 6 h, 24 h, 3 days, 7 days, and the watcher restarts 
 })
 
 const SETTINGS = '/home/u/.claude/tasklist/settings.json'
-const savedSettings = (calls: { files: Record<string, string> }) => JSON.parse(calls.files[SETTINGS] ?? 'null')
+const savedSettings = (calls: { files: Record<string, string> }): (Shared & { updatedAt: number }) | null => JSON.parse(calls.files[SETTINGS] ?? 'null')
 
 test('Clear list, Ignore and Notify are saved where every session reads them', async ($, on) => {
   const calls = engine(on)
@@ -610,6 +611,71 @@ test('a plain reply that asks something is a decision; one that does not is done
   // Ignore holds until the session replies again.
   await ui.press({ key: 'ignore-billing' })
   expect((await ui.find({ type: 'Button', key: 'tab-overview' }))?.props.label).toBe('Needs you 3')
+  await ui.unmount()
+})
+
+test('the numbered list a reply ends with is on its card, and each item can be kept for later', async ($, on) => {
+  const calls = engine(on)
+  calls.scan = {
+    ...calls.scan,
+    sessions: [
+      ...calls.scan.sessions,
+      session('billing', {
+        name: 'Billing launch',
+        prompt: 'next?',
+        promptAt: NOW - 6 * MIN,
+        lastText: {
+          text: 'Two ways on:\n\n1. Show the options on the card\n2. Keep them in a Later list\n\nWhich one?',
+          ask: 'Which one?',
+          options: ['Show the options on the card', 'Keep them in a Later list'],
+          at: NOW - 5 * MIN,
+        },
+      }),
+    ],
+  }
+  await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
+  await settle()
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  await settle()
+  expect(await ui.find({ type: 'Text', text: '1. Show the options on the card' })).toBeTruthy()
+  expect(await ui.find({ type: 'Text', text: /Two ways on/ }), 'the opening is the body').toBeTruthy()
+  expect(await ui.find({ type: 'Button', key: 'later-open-billing' }), 'nothing kept yet').toBeUndefined()
+
+  await ui.press({ key: 'keep-billing-1' })
+  const kept = savedSettings(calls)?.later ?? []
+  expect(kept.map(l => [l.text, l.sessionId, l.name, l.at])).toEqual([['Keep them in a Later list', 'billing', 'Billing launch', NOW]])
+  expect(await ui.find({ type: 'Button', key: 'keep-billing-1' }), 'kept once').toBeUndefined()
+  expect((await ui.find({ type: 'Button', key: 'tab-later' }))?.props.label).toBe('Later 1')
+  expect(await ui.find({ type: 'Text', text: 'Keep them in a Later list' }), 'the Later card').toBeTruthy()
+
+  // Done moves it to Done recently; Remove drops it.
+  const id = kept[0]!.id
+  await ui.press({ key: `later-done-later-${id}` })
+  expect(savedSettings(calls)?.later?.[0]?.doneAt).toBe(NOW)
+  expect((await ui.find({ type: 'Button', key: 'tab-later' }))?.props.label).toBe('Later 0')
+  expect((await ui.find({ type: 'Button', key: `done-open-later-${id}` }))?.props.label).toBe('✓ Keep them in a Later list')
+
+  await ui.press({ key: 'keep-billing-0' })
+  const second = savedSettings(calls)?.later?.find(l => l.doneAt === undefined)
+  expect(second?.text).toBe('Show the options on the card')
+  await ui.press({ key: `later-drop-later-${second!.id}` })
+  expect(savedSettings(calls)?.later?.map(l => l.text)).toEqual(['Keep them in a Later list'])
+  await ui.unmount()
+})
+
+test('an item kept in another session shows in Later here, with no refresh', async ($, on) => {
+  const calls = engine(on)
+  await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
+  await settle()
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  await settle()
+  const entry = { id: 'x:1', text: 'Close the milestone', sessionId: 'gone', name: 'Release prep', at: NOW - 60 * MIN }
+  calls.scan = { ...calls.scan, settings: { ignored: {}, clearedAt: 0, notify: 'all', historyHours: 24, later: [entry, { bad: true }], updatedAt: NOW + 5 } } as typeof calls.scan
+  calls.push()
+  await settle()
+  expect((await ui.find({ type: 'Button', key: 'tab-later' }))?.props.label, 'a malformed entry is left out').toBe('Later 1')
+  expect(await ui.find({ type: 'Text', text: 'Close the milestone' })).toBeTruthy()
+  expect(await ui.find({ type: 'Text', text: 'kept 1 h ago' })).toBeTruthy()
   await ui.unmount()
 })
 

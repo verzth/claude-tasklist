@@ -1,6 +1,6 @@
 {
   "name": "tasklist",
-  "version": "0.6.3",
+  "version": "0.7.0",
   "description": "Tasks pane beside the chat: every Claude Code session on this machine that needs your approval, decision or help, what each running session is doing step by step, and what finished. One click jumps to the session. Reads local files only; costs no model tokens.",
   "author": {
     "name": "ai",
