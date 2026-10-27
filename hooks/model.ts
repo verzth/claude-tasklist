@@ -1,6 +1,6 @@
 // Turns the scan into the items the pane draws. Pure functions, no engine calls.
 
-import type { Item, Kind, LaterEntry, LiveApproval, Notify, PlanItem, Prefs, ScannedSession, Shared, ToolUse } from '../types'
+import type { Item, Kind, LaterEntry, LiveApproval, Notify, PlanItem, Prefs, ReplyText, ScannedSession, Shared, ToolUse } from '../types'
 
 const HOUR = 60 * 60 * 1000
 /** The ranges Done recently cycles through, in hours. */
@@ -148,18 +148,35 @@ export function describeActivity(unanswered: ToolUse[] | undefined): string | un
   return what ? `${name} · ${what}` : name
 }
 
+/** `[label](link)` -> label */
+const unlink = (s: string | undefined) => s?.replace(/\[([^\]]*)\]\([^)]*\)/g, '$1')
+
 /** A reply as a card's body: its opening, on one line, without the line already shown as the title. */
 function replyBody(text: string | undefined, ask: string, listed?: boolean): string | undefined {
   const flat = (text ?? '')
     .split('\n')
-    .map(l => l.replace(/\*\*|`/g, '').trim())
+    .map(l => l.replace(/\[([^\]]*)\]\([^)]*\)/g, '$1').replace(/\*\*|`/g, '').trim())
     .filter(l => l && l.replace(/^(#+|[-*•]|\d+[.)])\s*/, '') !== ask && !(listed && /^\d+[.)]\s/.test(l)))
     .join(' · ')
   return flat ? (flat.length > 240 ? `${flat.slice(0, 239)}…` : flat) : undefined
 }
 
-/** What one session needs, or what it is doing. */
-export function classify(s: ScannedSession, selfId: string): Item {
+/**
+ * An ask a session passed on from another one it links to, such as the session it started,
+ * is settled once that session moved on: the person answered it there, or it shows its own card.
+ */
+function passedOnAndSettled(reply: ReplyText, find: ((hostId: string) => ScannedSession | undefined) | undefined, selfId: string): boolean {
+  if (!reply.about?.length || !find) return false
+  return reply.about.some(id => {
+    const other = find(id)
+    if (!other) return false
+    if ((other.promptAt ?? 0) > (reply.at ?? 0)) return true
+    return ATTENTION.includes(classify(other, selfId).kind)
+  })
+}
+
+/** What one session needs, or what it is doing. `find` looks up another session by its desktop id. */
+export function classify(s: ScannedSession, selfId: string, find?: (hostId: string) => ScannedSession | undefined): Item {
   const base = {
     id: s.sessionId,
     sessionId: s.sessionId,
@@ -212,7 +229,7 @@ export function classify(s: ScannedSession, selfId: string): Item {
     return { ...base, kind: 'blocked', title: w.ask ?? 'Blocked until you answer', body: w.recap, options: w.actions, ...listed, at: w.at, fingerprint: `b:${w.at}` }
   if (w?.ask) return { ...base, kind: 'decision', title: w.ask, body: w.recap, options: w.actions, ...listed, at: w.at, fingerprint: `d:${w.at}` }
   // A plain reply (no next-step box) that asks something or lists decisions for the person.
-  if (!w && reply?.ask)
+  if (!w && reply?.ask && !passedOnAndSettled(reply, find, selfId))
     return { ...base, kind: 'decision', title: reply.ask, body: replyBody(reply.text, reply.ask, !!reply.options?.length), ...listed, at: reply.at, fingerprint: `t:${reply.at}` }
   const at = w?.at ?? s.lastText?.at ?? s.lastAt ?? s.statusAt
   return {
@@ -220,7 +237,7 @@ export function classify(s: ScannedSession, selfId: string): Item {
     kind: 'done',
     title: base.name,
     prompt: s.prompt,
-    body: w?.recap ?? s.lastText?.text?.split('\n')[0],
+    body: w?.recap ?? unlink(s.lastText?.text?.split('\n')[0]),
     steps: s.plan ?? undefined,
     at,
     fingerprint: `f:${at}`,
@@ -251,7 +268,7 @@ export function pastItems(s: ScannedSession, selfId: string): Item[] {
       hostSessionId: s.hostSessionId,
       kind: 'done' as const,
       title: name,
-      body: h.wrap?.recap ?? h.lastText?.text?.split('\n')[0],
+      body: h.wrap?.recap ?? unlink(h.lastText?.text?.split('\n')[0]),
       prompt: h.prompt,
       name,
       cwd: s.cwd,
@@ -282,7 +299,9 @@ export function laterItems(later: LaterEntry[], selfId: string): Item[] {
 }
 
 export function buildView(sessions: ScannedSession[], prefs: Prefs, selfId: string, now: number): View {
-  const all = sessions.map(s => classify(s, selfId))
+  const byHost = new Map(sessions.filter(s => s.hostSessionId).map(s => [s.hostSessionId!, s]))
+  const find = (id: string) => byHost.get(id)
+  const all = sessions.map(s => classify(s, selfId, find))
   const past = sessions.flatMap(s => pastItems(s, selfId))
   const needs = all.filter(i => ATTENTION.includes(i.kind))
   const isIgnored = (i: Item) => prefs.ignored[i.sessionId] === i.fingerprint

@@ -679,6 +679,54 @@ test('an item kept in another session shows in Later here, with no refresh', asy
   await ui.unmount()
 })
 
+test('an ask a session passed on from the one it started is settled once that one moves on', async ($, on) => {
+  const calls = engine(on)
+  const base = calls.scan
+  const relay = (childPromptAt: number, childWrap: Record<string, unknown>) => ({
+    ...base,
+    sessions: [
+      ...base.sessions,
+      session('parent', {
+        name: 'Check the DNS error',
+        hostSessionId: 'local_parent-1',
+        prompt: 'go',
+        promptAt: NOW - 30 * MIN,
+        lastText: {
+          text: 'Session [Fix the logo](#local_child-1) found the cause and waits for your approval of the migration.',
+          ask: 'Session Fix the logo found the cause and waits for your approval of the migration.',
+          about: ['local_child-1'],
+          at: NOW - 10 * MIN,
+        },
+      }),
+      session('child', { name: 'Fix the logo', hostSessionId: 'local_child-1', prompt: 'look into it', promptAt: childPromptAt, wrap: childWrap }),
+    ],
+  })
+  // The child still waits, with its own card: the parent's copy of the ask is left out.
+  calls.scan = relay(NOW - 20 * MIN, { ask: 'Run the migration?', blocked: false, actions: [], at: NOW - 11 * MIN })
+  await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
+  await settle()
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  await settle()
+  expect(await ui.find({ type: 'Text', text: 'Run the migration?' })).toBeTruthy()
+  expect(await ui.find({ type: 'Button', key: 'ignore-parent' }), 'no second card for the same ask').toBeUndefined()
+
+  // Answered in the child: nothing is left waiting.
+  calls.scan = relay(NOW - 5 * MIN, { recap: 'Migrated.', blocked: false, actions: [], at: NOW - 2 * MIN })
+  calls.push()
+  await settle()
+  expect(await ui.find({ type: 'Button', key: 'ignore-parent' })).toBeUndefined()
+  expect(await ui.find({ type: 'Button', key: 'ignore-child' })).toBeUndefined()
+  expect((await ui.find({ type: 'Button', key: 'done-open-parent' }))?.props.label).toBe('✓ go')
+  expect(await ui.find({ type: 'Text', text: /^Session Fix the logo found/ }), 'the link reads as its name').toBeTruthy()
+
+  // A child that has not moved on and asks nothing itself: the parent's card is all there is.
+  calls.scan = relay(NOW - 20 * MIN, { recap: 'Found the cause.', blocked: false, actions: [], at: NOW - 11 * MIN })
+  calls.push()
+  await settle()
+  expect(await ui.find({ type: 'Button', key: 'ignore-parent' })).toBeTruthy()
+  await ui.unmount()
+})
+
 // What the person typing `/tasklist demo` at the prompt sends.
 const demoCommand = { command: 'tasklist', args: 'demo', origin: { kind: 'composer' }, presentation: { isFullscreen: false, columns: 80 } } as unknown as CommandRunInput
 
