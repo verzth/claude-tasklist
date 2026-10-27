@@ -42,7 +42,7 @@ export type ScannedSession = {
   prompt?: string
   plan?: PlanItem[] | null
   wrap?: Wrap | null
-  lastText?: { text?: string; at?: number; ask?: string; options?: string[] }
+  lastText?: ReplyText
   unanswered?: ToolUse[]
   lastAt?: number
   approvals: LiveApproval[]
@@ -52,12 +52,24 @@ export type ScannedSession = {
   history?: PastTask[]
 }
 
+/** The last thing a session said in a turn. */
+export type ReplyText = {
+  text?: string
+  at?: number
+  /** The line that asks the person something, if any. */
+  ask?: string
+  /** Desktop sessions (`local_…`) that line links to: an ask passed on from them. */
+  about?: string[]
+  /** The numbered list the reply ends with. */
+  options?: string[]
+}
+
 export type PastTask = {
   promptAt?: number
   prompt?: string
   plan?: PlanItem[] | null
   wrap?: Wrap | null
-  lastText?: { text?: string; at?: number; ask?: string; options?: string[] }
+  lastText?: ReplyText
   endAt?: number
 }
 

@@ -37,7 +37,7 @@ const CHUNK = 2 << 20
 const TEXT_MAX = 600
 const INPUT_KEYS = 8
 const PENDING_MAX = 10
-const STATE_V = 4 // 3: plain replies are tasks too, and carry the line that asks; 4: and the numbered list they end with
+const STATE_V = 5 // 3: plain replies are tasks too, and carry the line that asks; 4: and the numbered list they end with; 5: and the sessions that line links to
 const CACHE_STALE_MS = 2 * 24 * 60 * 60 * 1000
 
 const PLAN_TOOL = /(^|__)update_plan$/
@@ -160,6 +160,7 @@ const ASK_WORDS = [
 
 const plainLine = line =>
   line
+    .replace(/\[([^\]]*)\]\([^)]*\)/g, '$1') // [label](link) -> label
     .replace(/`([^`]*)`/g, '$1')
     .replace(/\*\*|__/g, '')
     .replace(/^\s*(#+|[-*•]|\d+[.)])\s*/, '')
@@ -170,14 +171,24 @@ const plainLine = line =>
  * else the first line with asking or deciding wording. Code is left out.
  */
 export function askLine(text) {
+  return askOf(text)?.line
+}
+
+/**
+ * The asking line, and the desktop sessions it links to (`[name](#local_…)`): a reply that
+ * passes on another session's ask, such as a session reporting what the one it started waits for.
+ */
+export function askOf(text) {
   if (typeof text !== 'string') return undefined
-  const lines = text
+  const raw = text
     .replace(/```[\s\S]*?(```|$)/g, '')
     .split('\n')
-    .map(plainLine)
-    .filter(Boolean)
-  const question = lines.slice(-3).findLast(l => /\?[)"'”’*_]*$/.test(l))
-  return clip(question ?? lines.find(l => ASK_WORDS.some(w => w.test(l))), 200)
+    .map(l => ({ raw: l, line: plainLine(l) }))
+    .filter(l => l.line)
+  const found = raw.slice(-3).findLast(l => /\?[)"'”’*_]*$/.test(l.line)) ?? raw.find(l => ASK_WORDS.some(w => w.test(l.line)))
+  if (!found) return undefined
+  const about = [...new Set([...found.raw.matchAll(/\]\(#(local_[A-Za-z0-9-]{1,64})\)/g)].map(m => m[1]))]
+  return { line: clip(found.line, 200), ...(about.length ? { about } : {}) }
 }
 
 const OPTION_MAX = 8
@@ -250,9 +261,15 @@ export function applyLine(state, m) {
   if (when) t.lastAt = when
   for (const b of blocks(m)) {
     if (m.type === 'assistant' && b.type === 'text' && b.text?.trim()) {
-      const ask = askLine(b.text)
+      const asked = askOf(b.text)
       const options = optionLines(b.text)
-      t.lastText = { text: clip(b.text), at: when, ...(ask ? { ask } : {}), ...(options.length ? { options } : {}) }
+      t.lastText = {
+        text: clip(b.text),
+        at: when,
+        ...(asked ? { ask: asked.line } : {}),
+        ...(asked?.about ? { about: asked.about } : {}),
+        ...(options.length ? { options } : {}),
+      }
       t.active = true
     }
     if (m.type === 'assistant' && b.type === 'tool_use') {

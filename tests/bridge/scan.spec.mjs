@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { after, test } from 'node:test'
 
-import { advance, askLine, diskStore, optionLines, parseArgs, readTurn, scan } from '../../bridge/lib.mjs'
+import { advance, askLine, askOf, diskStore, optionLines, parseArgs, readTurn, scan } from '../../bridge/lib.mjs'
 
 const dirs = []
 after(() => dirs.forEach(d => rmSync(d, { recursive: true, force: true })))
@@ -305,6 +305,14 @@ test('the demo sessions read as every kind of card, with no errors', async () =>
   const later = JSON.parse(readFileSync(join(dir, 'later.json'), 'utf8'))
   assert.equal(later.length, 4)
   assert.ok(later.every(l => out.sessions.some(s => s.sessionId === l.sessionId)), 'every kept item belongs to a demo session')
+})
+
+test('an ask that links to another desktop session names it, and reads the link as its name', () => {
+  assert.deepEqual(askOf('Sesi [Fix logo](#local_be04-58c2) menunggu persetujuan Anda untuk migrasi.\n\n- detail'), {
+    line: 'Sesi Fix logo menunggu persetujuan Anda untuk migrasi.',
+    about: ['local_be04-58c2'],
+  })
+  assert.deepEqual(askOf('See [the docs](https://example.com). Should I merge?'), { line: 'See the docs. Should I merge?' })
 })
 
 test('the numbered list a reply ends with is read as its options', () => {
