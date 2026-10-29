@@ -207,7 +207,7 @@ test('Open session opens the Desktop deep link', async ($, on) => {
   await settle()
   const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
   await ui.press({ key: 'open-checkout' })
-  expect(calls.runs.at(-1)).toEqual(['open', 'claude://code/continue?session=local_checkout&source=tasklist'])
+  expect(calls.runs.at(-1)).toEqual(['open', 'claude://claude.ai/epitaxy/local_checkout'])
   await ui.unmount()
 })
 
