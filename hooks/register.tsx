@@ -9,7 +9,7 @@ import {
   buildView,
   changes,
   clock,
-  continueUrl,
+  sessionUrl,
   DEFAULT_PREFS,
   historyLabel,
   laterId,
@@ -373,7 +373,7 @@ async function openSession($: EngineInterface, item: Item) {
     $.ui.toast(`"${item.name}" is a demo session. /tasklist demo shows your own sessions again.`)
     return
   }
-  const url = continueUrl(item)
+  const url = sessionUrl(item)
   if (!url) {
     $.ui.toast(`"${item.name}" runs outside the Desktop app, so there is no session to jump to.`)
     return

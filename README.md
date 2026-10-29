@@ -49,7 +49,7 @@ Requires Node.js 18 or newer on `PATH`: the session reader runs as a small Node 
 | **Needs you / Later / Running / Done / All** | The first tab shows the sections together; the others show one list each. |
 | **+ Later** | Keeps an item of a reply's numbered list in Later. The card then says *In Later*. |
 | **✓ Done** / **Remove** (in Later) | Done moves the item to Done recently; Remove drops it. |
-| **Open session →** | Opens that session in the desktop app (`claude://code/continue?session=…`). Sessions started in a terminal have no such link. |
+| **Open session →** | Opens that session in the desktop app (`claude://claude.ai/epitaxy/local_…`, the link the app itself gives a session). Sessions started in a terminal have no such link. |
 | **Ignore** | Hides a Needs-you card until that session asks something new: a new question, approval or blocker brings it back. **N ignored · Show** lists the hidden ones, with **Unignore**. |
 | **Clear list** | Empties Done recently. A session that finishes again shows up anew. |
 | **Last 24 h** | How far back Done recently reaches: cycles 6 h → 24 h → 3 days → 7 days. A longer range reads each transcript again, further back, once. |

@@ -359,9 +359,14 @@ export function bandText(items: Item[]): string | undefined {
   return `${first.name} ${what}${items.length > 1 ? ` · ${items.length - 1} more` : ''}`
 }
 
-export function continueUrl(item: Pick<Item, 'hostSessionId'>): string | undefined {
+/**
+ * The link the desktop app gives a session itself (`claude://claude.ai/epitaxy/local_…`).
+ * Not `claude://code/continue?session=…`: the app treats that one as an OS entry point
+ * and drops it without a word while those are off or not ready.
+ */
+export function sessionUrl(item: Pick<Item, 'hostSessionId'>): string | undefined {
   return item.hostSessionId && /^local_[A-Za-z0-9-]{1,64}$/.test(item.hostSessionId)
-    ? `claude://code/continue?session=${item.hostSessionId}&source=tasklist`
+    ? `claude://claude.ai/epitaxy/${item.hostSessionId}`
     : undefined
 }
 
