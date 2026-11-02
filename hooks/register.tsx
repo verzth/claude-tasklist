@@ -50,13 +50,6 @@ let configDir = ''
 let ownId = ''
 const pending = new Map<string, LiveApproval>()
 let progressAt = 0
-// The session's permission mode, as the classic hook events report it. In these modes an
-// "ask" verdict reaches nobody: bypassPermissions allows the call, dontAsk refuses it.
-const NOBODY_ASKED = new Set(['bypassPermissions', 'dontAsk'])
-let permissionMode: string | undefined
-const noteMode = (mode: unknown) => {
-  if (typeof mode === 'string' && mode) permissionMode = mode
-}
 let settingsAt = 0 // updatedAt of the shared settings this session last applied or wrote
 let demoDir: string | undefined // `/tasklist demo`: made-up sessions instead of the real ones
 let demoLater: LaterEntry[] = [] // and their made-up Later list
@@ -446,9 +439,10 @@ export const register: Register = on => {
   on('tool.check', async ($, e, next) => {
     const verdict = await next(e)
     // Reporting never changes the verdict, and a failure here never reaches the call.
-    // Only an ask someone answers, not one the session's mode settles on its own.
-    const waitsForPerson = !NOBODY_ASKED.has(permissionMode ?? '')
-    if (verdict.decision === 'ask' && waitsForPerson && e.tool_use_id && ownId) {
+    // An ask nobody can answer (no approver: dontAsk, headless) is never reported. In the
+    // desktop app the approver is always the host, which asks the person or, in bypass
+    // mode, answers alone; the pane leaves those out by the mode the transcript records.
+    if (verdict.decision === 'ask' && e.approver !== undefined && e.tool_use_id && ownId) {
       try {
         pending.set(e.tool_use_id, {
           toolUseId: e.tool_use_id,
@@ -461,30 +455,6 @@ export const register: Register = on => {
       } catch {}
     }
     return verdict
-  })
-
-  // The permission mode, kept current: each of these carries it.
-  on('classic.SessionStart', ($, e, next) => {
-    noteMode(e.permission_mode)
-    return next(e)
-  })
-  on('classic.UserPromptSubmit', ($, e, next) => {
-    noteMode(e.permission_mode)
-    return next(e)
-  })
-  on('classic.PostToolUse', ($, e, next) => {
-    noteMode(e.permission_mode)
-    return next(e)
-  })
-  // The ask on its way to be answered: in a mode that answers it alone, it never waited for anyone.
-  on('classic.PermissionRequest', ($, e, next) => {
-    noteMode(e.permission_mode)
-    if (NOBODY_ASKED.has(permissionMode ?? '')) {
-      let dropped = false
-      for (const [id, a] of pending) if (a.tool === e.tool_name) dropped = pending.delete(id) || dropped
-      if (dropped) reportLive($)
-    }
-    return next(e)
   })
 
   // Answered (and run, or refused): no longer waiting.

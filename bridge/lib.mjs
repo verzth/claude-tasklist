@@ -37,7 +37,7 @@ const CHUNK = 2 << 20
 const TEXT_MAX = 600
 const INPUT_KEYS = 8
 const PENDING_MAX = 10
-const STATE_V = 5 // 3: plain replies are tasks too, and carry the line that asks; 4: and the numbered list they end with; 5: and the sessions that line links to
+const STATE_V = 6 // 3: plain replies are tasks too, and carry the line that asks; 4: and the numbered list they end with; 5: and the sessions that line links to; 6: the session's permission mode
 const CACHE_STALE_MS = 2 * 24 * 60 * 60 * 1000
 
 const PLAN_TOOL = /(^|__)update_plan$/
@@ -246,6 +246,8 @@ function closeTurn(state) {
 }
 
 export function applyLine(state, m) {
+  // Each prompt line records the mode the session was in: bypassPermissions and dontAsk settle asks alone.
+  if (typeof m?.permissionMode === 'string' && m.permissionMode) state.mode = m.permissionMode
   if (isPrompt(m)) {
     // Only what the person typed starts a task: a background task's notification or a
     // peer's message arrives wrapped in tags and continues the task it belongs to.
@@ -375,6 +377,7 @@ export function view(state, now = Date.now(), historyMs = state.historyMs ?? HIS
     t = { ...last, pending: {}, lastAt: last.endAt }
   }
   return {
+    ...(state.mode ? { permissionMode: state.mode } : {}),
     promptAt: t?.promptAt,
     prompt: t?.prompt,
     plan: t?.planTouched || t?.plan ? t.plan : null,

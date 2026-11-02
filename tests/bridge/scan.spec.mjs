@@ -315,6 +315,13 @@ test('an ask that links to another desktop session names it, and reads the link 
   assert.deepEqual(askOf('See [the docs](https://example.com). Should I merge?'), { line: 'See the docs. Should I merge?' })
 })
 
+test('the permission mode is the one the last prompt line recorded', () => {
+  const line = (mode, text) => JSON.stringify({ type: 'user', timestamp: new Date().toISOString(), permissionMode: mode, message: { role: 'user', content: text } })
+  assert.equal(readTurn(`${line('default', 'one')}\n${line('bypassPermissions', 'two')}\n`).permissionMode, 'bypassPermissions')
+  assert.equal(readTurn(`${line('bypassPermissions', 'one')}\n${line('default', 'two')}\n`).permissionMode, 'default')
+  assert.equal(readTurn(JSON.stringify({ type: 'user', message: { role: 'user', content: 'x' } })).permissionMode, undefined)
+})
+
 test('the numbered list a reply ends with is read as its options', () => {
   assert.deepEqual(optionLines('Two ways:\n\n1. **Cards:** show them on the card\n2. `Later` list\n   with a done button\n\nWhich one?'), [
     'Cards: show them on the card',
