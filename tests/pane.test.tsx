@@ -141,8 +141,6 @@ function engine(on: On) {
   on('ui.log', () => ({ value: undefined }))
   on('session.start', (_, e) => ({ cwd: e.cwd }))
   // Nothing to decide: these only tell the plugin the session's permission mode.
-  on('classic.UserPromptSubmit', () => ({}))
-  on('classic.PermissionRequest', () => ({}))
   return calls
 }
 
@@ -239,7 +237,7 @@ test('an approval this session waits for is written for the other sessions, and 
   on('tool.check', () => ({ decision: 'ask' }))
   on('session.end', () => ({ sessionId: 'self' }))
   await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
-  const verdict = await $.tool.check({ tool: 'Bash', input: { command: 'pnpm install', description: 'Install' }, tool_use_id: 'toolu_1' })
+  const verdict = await $.tool.check({ tool: 'Bash', input: { command: 'pnpm install', description: 'Install' }, tool_use_id: 'toolu_1', approver: 'host' })
   expect(verdict.decision, 'the verdict is left as it was').toBe('ask')
   await settle()
 
@@ -260,7 +258,7 @@ test('a query without a call id, or an allowed call, writes nothing', async ($, 
   await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
   await $.tool.check({ tool: 'Bash', input: { command: 'ls' } })
   decision = 'allow'
-  await $.tool.check({ tool: 'Bash', input: { command: 'ls' }, tool_use_id: 'toolu_2' })
+  await $.tool.check({ tool: 'Bash', input: { command: 'ls' }, tool_use_id: 'toolu_2', approver: 'person' })
   await settle()
   expect(calls.writes).toEqual([])
 })
@@ -752,31 +750,48 @@ test('/tasklist demo reads made-up sessions, and leaves the real settings alone'
   await ui.unmount()
 })
 
-test('in bypass mode an ask is answered by the mode, so it is never reported as waiting', async ($, on) => {
+test('an ask nobody can answer is never reported; one the host or a person answers is', async ($, on) => {
   const calls = engine(on)
   on('tool.check', () => ({ decision: 'ask' }))
   await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
-  await $.classic.UserPromptSubmit({ prompt: 'open the site', permission_mode: 'bypassPermissions' })
-  await $.tool.check({ tool: 'mcp__claude-in-chrome__browser_batch', input: { actions: '[]' }, tool_use_id: 'toolu_b' })
+  // No approver: dontAsk, or a headless session with nobody to ask.
+  await $.tool.check({ tool: 'Bash', input: { command: 'make deploy' }, tool_use_id: 'toolu_n' })
   await settle()
   expect(calls.writes.filter(w => w.path.endsWith('/live/self.json'))).toEqual([])
 
-  // Back in the default mode, an ask waits for the person again.
-  await $.classic.UserPromptSubmit({ prompt: 'deploy it', permission_mode: 'default' })
-  await $.tool.check({ tool: 'Bash', input: { command: 'make deploy' }, tool_use_id: 'toolu_d' })
+  // The desktop app answers every ask as the host, putting it to the person.
+  await $.tool.check({ tool: 'Bash', input: { command: 'make deploy' }, tool_use_id: 'toolu_h', approver: 'host' })
   await settle()
-  expect(JSON.parse(calls.writes.at(-1)?.text ?? '{}').approvals?.[0]?.toolUseId).toBe('toolu_d')
+  expect(JSON.parse(calls.writes.at(-1)?.text ?? '{}').approvals?.[0]?.toolUseId).toBe('toolu_h')
+  await $.tool.check({ tool: 'Bash', input: { command: 'make test' }, tool_use_id: 'toolu_p', approver: 'person' })
+  await settle()
+  expect(JSON.parse(calls.writes.at(-1)?.text ?? '{}').approvals).toHaveLength(2)
 })
 
-test('an ask reported before the mode was known is cleared when its request shows bypass mode', async ($, on) => {
+test('a session in bypass or dontAsk mode shows no approval card: its mode settles the ask', async ($, on) => {
   const calls = engine(on)
-  on('tool.check', () => ({ decision: 'ask' }))
+  const approval = { toolUseId: 'toolu_b', tool: 'mcp__claude-in-chrome__browser_batch', input: { actions: '[]' }, at: NOW - MIN }
+  const base = calls.scan
+  const withMode = (permissionMode: string) => ({
+    ...base,
+    sessions: [...base.sessions, session('browse', { name: 'Browse the site', status: 'busy', promptAt: NOW - 5 * MIN, permissionMode, approvals: [approval] })],
+  })
+  calls.scan = withMode('bypassPermissions')
   await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
-  await $.tool.check({ tool: 'mcp__claude-in-chrome__browser_batch', input: { actions: '[]' }, tool_use_id: 'toolu_c' })
   await settle()
-  expect(JSON.parse(calls.writes.at(-1)?.text ?? '{}').approvals).toHaveLength(1)
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  await settle()
+  expect(await ui.find({ type: 'Button', key: 'ignore-browse' })).toBeUndefined()
 
-  await $.classic.PermissionRequest({ tool_name: 'mcp__claude-in-chrome__browser_batch', tool_input: { actions: '[]' }, permission_mode: 'bypassPermissions' })
+  calls.scan = withMode('dontAsk')
+  calls.push()
   await settle()
-  expect(JSON.parse(calls.writes.at(-1)?.text ?? '{}').approvals).toEqual([])
+  expect(await ui.find({ type: 'Button', key: 'ignore-browse' })).toBeUndefined()
+
+  // Back in the default mode, the same ask waits for the person.
+  calls.scan = withMode('default')
+  calls.push()
+  await settle()
+  expect(await ui.find({ type: 'Button', key: 'ignore-browse' })).toBeTruthy()
+  await ui.unmount()
 })

@@ -125,8 +125,15 @@ function questionItem(t: ToolUse): Pick<Item, 'title' | 'body' | 'options'> {
   }
 }
 
-/** Approvals still open: the newest first; ones from before this turn are stale. */
+/** Modes in which an ask reaches nobody: bypassPermissions allows the call, dontAsk refuses it. */
+const NOBODY_ASKED = new Set(['bypassPermissions', 'dontAsk'])
+
+/**
+ * Approvals still open: the newest first; ones from before this turn are stale, and none
+ * while the session's mode settles its asks alone (an ask the host answered by itself).
+ */
 function openApprovals(s: ScannedSession): LiveApproval[] {
+  if (NOBODY_ASKED.has(s.permissionMode ?? '')) return []
   return s.approvals.filter(a => a.at >= (s.promptAt ?? 0)).sort((a, b) => b.at - a.at)
 }
 

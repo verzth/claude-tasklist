@@ -35,6 +35,8 @@ export type ScannedSession = {
   cwd?: string
   entrypoint?: string
   status: 'busy' | 'idle' | 'waiting' | string
+  /** The mode the transcript last recorded (`default`, `bypassPermissions`, ...). */
+  permissionMode?: string
   waitingFor?: string
   statusAt?: number
   startedAt?: number
