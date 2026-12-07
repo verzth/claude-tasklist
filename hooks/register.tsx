@@ -2,7 +2,7 @@ import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Register, RenderChildren } from 'claude-code'
 
 import type { Item, LaterEntry, LiveApproval, Prefs, Scan, Tab } from '../types'
-import { band } from './band'
+import { band, syncBandBar } from './band'
 import {
   ago,
   bandText,
@@ -513,6 +513,7 @@ export const register: Register = on => {
   on('ui.render', { component: 'AbovePrompt' }, async ($, e, next) => {
     const previous = await next(e)
     if (e.props.hasSurvey) return previous
+    await syncBandBar($)
     const { Box, Button, Text } = $.ui.resolve(e)
     const scan = await read($, scanState)
     const p = await read($, prefs)
