@@ -29,7 +29,7 @@ Nothing is sent to a model: the pane reads files Claude Code already writes on t
 ## Install
 
 ```bash
-claude plugin marketplace add https://git.verzth.work/ai/claude-tasklist.git
+claude plugin marketplace add https://github.com/verzth/claude-tasklist.git
 ```
 
 ```bash

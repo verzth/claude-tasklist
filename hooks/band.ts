@@ -2,7 +2,7 @@
 // a list of info lines. Each mod's render hook gets the band drawn by the mods beneath
 // it (`previous`); when that band follows this layout, its buttons and lines are taken
 // over, so every button stays in one row however long a line gets. The same file ships
-// in each mod that draws there (tasklist, bi-dash, workers); keep the copies in step.
+// in each mod that draws there (tasklist, bi-dash, workers, sysmon); keep the copies in step.
 
 const MARK = 'mods-band'
 
@@ -32,16 +32,23 @@ export function bandParts(previous: Node): { buttons: Node[]; lines: Node[] } {
 
 type BoxCtor = (props: Record<string, unknown>) => unknown
 
+let hideButtons = false
+/** Looks for the band-bar mod's marker command; a failed lookup leaves each mod's own buttons. */
+export async function syncBandBar($: { command: { list: () => Promise<{ name: string }[]> } }): Promise<void> {
+  try { hideButtons = (await $.command.list()).some(c => c.name === 'bandbar') } catch { hideButtons = false }
+}
+
 /** The band with this mod's buttons added to the row and its lines added to the list. */
 export function band(Box: BoxCtor, previous: Node, buttons: Node[], lines: Node[]): unknown {
   const prior = bandParts(previous)
   const allLines = [...prior.lines, ...lines.filter(Boolean)]
+  if (hideButtons && !allLines.length) return previous
   return Box({
     key: MARK,
     flexDirection: 'column',
     rowGap: 1,
     children: [
-      Box({ key: `${MARK}-buttons`, flexDirection: 'row', flexWrap: 'wrap', alignItems: 'center', columnGap: 1, rowGap: 1, children: [...prior.buttons, ...buttons] }),
+      ...(hideButtons ? [] : [Box({ key: `${MARK}-buttons`, flexDirection: 'row', flexWrap: 'wrap', alignItems: 'center', columnGap: 1, rowGap: 1, children: [...prior.buttons, ...buttons] })]),
       ...(allLines.length ? [Box({ key: `${MARK}-lines`, flexDirection: 'column', children: allLines })] : []),
     ],
   })
